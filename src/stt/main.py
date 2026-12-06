@@ -5,8 +5,6 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from .api.routes import get_model, router
-from .middleware import DebugMiddleware
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
