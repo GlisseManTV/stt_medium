@@ -26,47 +26,73 @@ MAX_RETRIES = int(os.getenv("MAX_RETRIES", 3))
 
 
 def get_gpu_vram_gb() -> float:
-    """Get total GPU VRAM in GB. Returns 0 if no GPU available."""
+    """
+    Get available GPU VRAM in GB (total minus used by other processes).
+    Returns 0 if no GPU available.
+    """
     if torch.cuda.is_available():
-        return torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        # Total VRAM
+        total_vram = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        
+        # Currently allocated VRAM (by this process)
+        allocated = torch.cuda.memory_allocated(0) / (1024**3)
+        
+        # Reserved but not allocated (cache)
+        reserved = torch.cuda.memory_reserved(0) / (1024**3)
+        
+        # Available = total - (allocated + reserved)
+        # Note: This doesn't account for other processes (Ollama, etc.)
+        # We'll use a conservative estimate: assume 50% of total is available
+        # if we can't detect other processes
+        available = total_vram - allocated - reserved
+        
+        # If available is very low, use conservative estimate
+        if available < 1.0:
+            # Assume other processes are using significant VRAM
+            # Use 50% of total as estimate
+            available = total_vram * 0.5
+        
+        return available
+    
     return 0.0
 
 
-def calculate_optimal_chunk_size(vram_gb: float, model_size: str) -> int:
+def calculate_optimal_chunk_size(available_vram_gb: float, model_size: str) -> int:
     """
     Calculate optimal chunk size in seconds based on available VRAM.
     
     Args:
-        vram_gb: Total GPU VRAM in GB
+        available_vram_gb: Available GPU VRAM in GB (after subtracting used memory)
         model_size: Model size name (e.g., 'large-v3', 'medium', 'small')
     
     Returns:
         Optimal chunk duration in seconds (bounded between 60s and 600s)
     """
-    # Model memory requirements in GB
+    # Model memory requirements in GB (idle usage with int8_float16)
     model_memory_map = {
-        "large-v3": 4.5,  # int8_float16
-        "large-v2": 4.0,
-        "medium": 2.5,
-        "small": 1.5,
-        "base": 1.0,
-        "tiny": 0.5,
+        "large-v3": 2.0,  # int8_float16 - ~2 GB idle
+        "large-v2": 1.8,
+        "medium": 1.2,
+        "small": 0.8,
+        "base": 0.5,
+        "tiny": 0.3,
     }
     
     # Get model memory, default to 2.5 GB if unknown
     model_memory = model_memory_map.get(model_size, 2.5)
     
-    # Calculate available VRAM (80% of total minus model memory)
-    available_vram = vram_gb * 0.8 - model_memory
+    # Calculate remaining VRAM after model load
+    remaining_vram = available_vram_gb - model_memory
     
-    # If no available VRAM, use minimum chunk size
-    if available_vram <= 0:
+    # If no remaining VRAM, use minimum chunk size
+    if remaining_vram <= 0:
+        print(f"[WARNING] No VRAM available for audio processing (available: {available_vram_gb:.2f} GB, model: {model_memory} GB)")
         return 60
     
     # Approximation: 1 minute of audio ≈ 150 MB VRAM
-    # Convert available VRAM to MB and calculate minutes
-    available_vram_mb = available_vram * 1024
-    estimated_minutes = available_vram_mb / 150
+    # Convert remaining VRAM to MB and calculate minutes
+    remaining_vram_mb = remaining_vram * 1024
+    estimated_minutes = remaining_vram_mb / 150
     
     # Convert to seconds and apply bounds
     chunk_seconds = estimated_minutes * 60

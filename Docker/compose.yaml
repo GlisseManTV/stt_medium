@@ -25,7 +25,7 @@ services:
       - OUTPUT_DIR=/output
       - BATCH_SIZE=2
       # Variables pour la gestion mémoire GPU
-      - #CHUNK_DURATION=300          # 5 minutes par chunk (réduire à 180 si OOM persiste)
+      - CHUNK_DURATION=120          # 2 minutes par chunk (réduit pour GPU partagé avec Ollama)
       - CHUNK_OVERLAP=2             # 2 secondes de chevauchement entre chunks
       - COMPUTE_TYPE_FALLBACK=int8  # Fallback CPU en int8 (réduit mémoire de ~50%)
       - FALLBACK_TO_CPU=true        # Active le fallback automatique vers CPU
