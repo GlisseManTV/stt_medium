@@ -10,6 +10,8 @@ import sys
 import tempfile
 import torch
 import wave
+import threading
+import time
 
 app = FastAPI()
 
@@ -232,6 +234,43 @@ def transcribe_with_retry(model, audio_path, chunk_start=0.0, chunk_duration=Non
     raise last_error or RuntimeError("Transcription failed after all retries")
 
 
+class GPUMemoryMonitor:
+    """Monitor GPU memory usage peak during transcription."""
+    
+    def __init__(self):
+        self.peak_memory_mb = 0
+        self.peak_timestamp = None
+        self.monitoring = False
+        self.thread = None
+    
+    def start(self):
+        """Start monitoring GPU memory in a separate thread."""
+        self.monitoring = True
+        self.peak_memory_mb = 0
+        self.thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        self.thread.start()
+    
+    def stop(self):
+        """Stop monitoring and return peak memory."""
+        self.monitoring = False
+        if self.thread:
+            self.thread.join(timeout=1)
+        return self.peak_memory_mb, self.peak_timestamp
+    
+    def _monitor_loop(self):
+        """Monitor GPU memory usage."""
+        while self.monitoring:
+            if torch.cuda.is_available():
+                # Get current memory allocated by this process
+                current_memory = torch.cuda.memory_allocated(0) / (1024**2)  # Convert to MB
+                
+                if current_memory > self.peak_memory_mb:
+                    self.peak_memory_mb = current_memory
+                    self.peak_timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+            
+            time.sleep(0.1)  # Check every 100ms
+
+
 def transcribe_chunked(model, audio_path, total_duration):
     """
     Transcribe long audio in chunks to prevent OOM.
@@ -347,8 +386,15 @@ async def transcribe(file: UploadFile = File(...), model_name: str = Form("whisp
     with open(filename, "wb") as f:
         f.write(content)
 
+    # Initialize GPU memory monitor
+    gpu_monitor = GPUMemoryMonitor()
+    
     try:
         start_time = perf_counter()
+        
+        # Start GPU monitoring
+        gpu_monitor.start()
+        print(f"[INFO] GPU memory monitoring started")
         
         # Get audio duration
         duration = get_audio_duration(filename)
@@ -366,6 +412,10 @@ async def transcribe(file: UploadFile = File(...), model_name: str = Form("whisp
         text = "".join([segment.text for segment in segments])
         processing_time = perf_counter() - start_time
         
+        # Stop GPU monitoring and get peak
+        peak_memory_mb, peak_timestamp = gpu_monitor.stop()
+        print(f"[INFO] GPU memory peak: {peak_memory_mb:.2f} MB at {peak_timestamp}")
+        
         # Clear GPU memory after transcription
         clear_gpu_memory()
         
@@ -376,6 +426,8 @@ async def transcribe(file: UploadFile = File(...), model_name: str = Form("whisp
             f"Audio duration  : {info.duration:.2f} sec\n"
             f"Nr of char      : {len(text)}\n"
             f"Treatment duration: {processing_time:.2f} sec\n"
+            f"GPU peak memory : {peak_memory_mb:.2f} MB\n"
+            f"Peak timestamp  : {peak_timestamp}\n"
             f"{'-'*40}\n\n"
         )
 
@@ -393,6 +445,8 @@ async def transcribe(file: UploadFile = File(...), model_name: str = Form("whisp
 
     except Exception as e:
         print(f"[ERROR] Transcription failed: {e}")
+        # Stop monitoring even on error
+        gpu_monitor.stop()
         raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
     
     finally:
@@ -404,7 +458,9 @@ async def transcribe(file: UploadFile = File(...), model_name: str = Form("whisp
         "text": text,
         "language": info.language,
         "duration": info.duration,
-        "processing_time": processing_time
+        "processing_time": processing_time,
+        "gpu_peak_memory_mb": round(peak_memory_mb, 2),
+        "gpu_peak_timestamp": peak_timestamp
     })
 
 
