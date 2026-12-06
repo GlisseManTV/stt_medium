@@ -1,46 +1,46 @@
-# Documentation de l'API
+# API Documentation
 
-## Vue d'ensemble
+## Overview
 
-L'API STT Whisper expose un endpoint REST pour la transcription de fichiers audio. Elle est construite avec FastAPI et utilise [faster-whisper](https://github.com/SYSTRAN/faster-whisper) pour la transcription.
+The STT Whisper API exposes a REST endpoint for audio file transcription. It is built with FastAPI and uses [faster-whisper](https://github.com/SYSTRAN/faster-whisper) for transcription.
 
 > [!IMPORTANT]
-> L'endpoint `/audio/transcriptions` est protégé par une API key. La clé doit être fournie dans l'en-tête HTTP `X-API-Key` pour chaque requête.
+> The `/audio/transcriptions` endpoint is protected by an API key. The key must be provided in the HTTP header `X-API-Key` for each request.
 
-- **Base URL** : `http://localhost:9200`
-- **Documentation interactive** : `http://localhost:9200/docs` (Swagger UI)
-- **Format des requêtes** : `multipart/form-data`
+- **Base URL**: `http://localhost:9200`
+- **Interactive documentation**: `http://localhost:9200/docs` (Swagger UI)
+- **Request format**: `multipart/form-data`
 
 ---
 
-## Endpoint : `POST /audio/transcriptions`
+## Endpoint: `POST /audio/transcriptions`
 
-Transcrit un fichier audio uploadé. Pour les fichiers dont la durée dépasse `CHUNK_DURATION` secondes (défaut : 300s), le chunking adaptatif est utilisé automatiquement.
+Transcribes an uploaded audio file. For files whose duration exceeds `CHUNK_DURATION` seconds (default: 300s), adaptive chunking is used automatically.
 
-### Authentification
+### Authentication
 
-L'API utilise une clé API transmise via l'en-tête HTTP `X-API-Key`.
+The API uses an API key transmitted via the HTTP header `X-API-Key`.
 
-| En-tête | Type | Requis | Description |
-|---------|------|--------|-------------|
-| `X-API-Key` | `string` | ✅ | Clé API définie par la variable d'environnement `API_KEY`. |
+| Header | Type | Required | Description |
+|--------|------|----------|-------------|
+| `X-API-Key` | `string` | ✅ | API key defined by the `API_KEY` environment variable. |
 
-Si la clé est absente ou invalide, l'API retourne une erreur `401 Unauthorized`.
+If the key is missing or invalid, the API returns a `401 Unauthorized` error.
 
-### Paramètres
+### Parameters
 
-| Paramètre | Type | Requis | Description |
-|-----------|------|--------|-------------|
-| `file` | `File` | ✅ | Fichier audio au format WAV |
-| `model_name` | `string` | ❌ | Nom du modèle (défaut : `whisper-1`). Le modèle réel utilisé est défini par la variable d'environnement `MODEL_SIZE`. |
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `file` | `File` | ✅ | Audio file in WAV format |
+| `model_name` | `string` | ❌ | Model name (default: `whisper-1`). The actual model used is defined by the `MODEL_SIZE` environment variable. |
 
-### Réponse
+### Response
 
-**Code 200 — Succès**
+**Code 200 — Success**
 
 ```json
 {
-  "text": "Bonjour le monde.",
+  "text": "Hello world.",
   "language": "fr",
   "duration": 12.34,
   "processing_time": 3.21,
@@ -49,22 +49,22 @@ Si la clé est absente ou invalide, l'API retourne une erreur `401 Unauthorized`
 }
 ```
 
-| Champ | Type | Description |
+| Field | Type | Description |
 |-------|------|-------------|
-| `text` | `string` | Texte transcrit complet |
-| `language` | `string` | Langue détectée (code ISO 639-1, ex : `fr`, `en`) |
-| `duration` | `float` | Durée de l'audio en secondes |
-| `processing_time` | `float` | Temps de traitement en secondes |
-| `gpu_peak_memory_mb` | `float` | Pic d'utilisation mémoire GPU en MB |
-| `gpu_peak_timestamp` | `string \| null` | Horodatage du pic mémoire GPU (format `HH:MM:SS.mmm`) |
+| `text` | `string` | Complete transcribed text |
+| `language` | `string` | Detected language (ISO 639-1 code, e.g.: `fr`, `en`) |
+| `duration` | `float` | Audio duration in seconds |
+| `processing_time` | `float` | Processing time in seconds |
+| `gpu_peak_memory_mb` | `float` | GPU memory usage peak in MB |
+| `gpu_peak_timestamp` | `string \| null` | GPU memory peak timestamp (format `HH:MM:SS.mmm`) |
 
-### Exemples de requêtes
+### Request Examples
 
 #### curl
 
 ```bash
 curl -X POST http://localhost:9200/audio/transcriptions \
-  -H "X-API-Key: votre-cle-api" \
+  -H "X-API-Key: your-api-key" \
   -F "file=@sample.wav" \
   -F "model_name=whisper-1"
 ```
@@ -75,7 +75,7 @@ curl -X POST http://localhost:9200/audio/transcriptions \
 import requests
 
 url = "http://localhost:9200/audio/transcriptions"
-headers = {"X-API-Key": "votre-cle-api"}
+headers = {"X-API-Key": "your-api-key"}
 
 with open("sample.wav", "rb") as f:
     files = {"file": ("sample.wav", f, "audio/wav")}
@@ -86,19 +86,19 @@ if response.status_code == 200:
     result = response.json()
     print(result["text"])
 else:
-    print(f"Erreur {response.status_code}: {response.json()}")
+    print(f"Error {response.status_code}: {response.json()}")
 ```
 
-### Codes d'erreur
+### Error Codes
 
 | Code | Description |
 |------|-------------|
-| `200` | Transcription réussie |
-| `401` | Clé API manquante ou invalide |
-| `422` | Erreur de validation (fichier manquant, format invalide) |
-| `500` | Erreur interne (échec de transcription, OOM non récupérable) |
+| `200` | Successful transcription |
+| `401` | Missing or invalid API key |
+| `422` | Validation error (missing file, invalid format) |
+| `500` | Internal error (transcription failure, unrecoverable OOM) |
 
-#### Exemple de réponse d'erreur
+#### Error Response Example
 
 ```json
 {
@@ -108,33 +108,33 @@ else:
 
 ---
 
-## Comportement du chunking
+## Chunking Behavior
 
-Pour les fichiers audio dont la durée dépasse `CHUNK_DURATION` secondes :
+For audio files whose duration exceeds `CHUNK_DURATION` seconds:
 
-1. L'audio est découpé en chunks de `CHUNK_DURATION` secondes avec un chevauchement de `CHUNK_OVERLAP` secondes.
-2. Chaque chunk est transcrit indépendamment avec la logique de retry/fallback.
-3. Les segments sont réassemblés avec des timestamps ajustés.
-4. La mémoire GPU est nettoyée entre chaque chunk.
-
----
-
-## Gestion OOM
-
-En cas d'erreur mémoire GPU (OOM) :
-
-1. **Tentatives 1-2** : Réessai avec le type de calcul actuel sur GPU.
-2. **Tentative 3** : Fallback automatique vers CPU avec `int8` (si `FALLBACK_TO_CPU=true`).
-3. La taille du batch est réduite à chaque échec si `BATCH_SIZE` est défini.
+1. The audio is split into chunks of `CHUNK_DURATION` seconds with `CHUNK_OVERLAP` seconds of overlap.
+2. Each chunk is transcribed independently with retry/fallback logic.
+3. Segments are reassembled with adjusted timestamps.
+4. GPU memory is cleaned between each chunk.
 
 ---
 
-## Sauvegarde des résultats
+## OOM Management
 
-Chaque transcription est sauvegardée dans `OUTPUT_DIR/STT_output/` avec le format :
+In case of GPU memory error (OOM):
+
+1. **Attempts 1-2**: Retry with the current compute type on GPU.
+2. **Attempt 3**: Automatic fallback to CPU with `int8` (if `FALLBACK_TO_CPU=true`).
+3. Batch size is reduced on each failure if `BATCH_SIZE` is defined.
+
+---
+
+## Results Saving
+
+Each transcription is saved in `OUTPUT_DIR/STT_output/` with the format:
 
 ```
-YYMMDD_HHMM_nom_original.txt
+YYMMDD_HHMM_original_name.txt
 ```
 
-Le fichier contient un en-tête avec les métadonnées (modèle, device, durée, temps de traitement, pic mémoire GPU) suivi du texte transcrit.
+The file contains a header with metadata (model, device, duration, processing time, GPU memory peak) followed by the transcribed text.

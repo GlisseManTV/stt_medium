@@ -1,4 +1,4 @@
-"""Découpage audio en chunks."""
+"""Audio chunking."""
 
 import os
 import tempfile
@@ -11,12 +11,12 @@ from ..utils.audio import split_audio_chunk
 from .memory import clear_gpu_memory, get_gpu_vram_gb
 from .transcription import TranscriptionService
 
-# Configuration du logger
+# Logger configuration
 logger = logging.getLogger(__name__)
 
 
 class Chunk(NamedTuple):
-    """Représente un chunk audio avec ses métadonnées."""
+    """Represents an audio chunk with its metadata."""
     index: int
     start_time: float
     duration: float
@@ -24,19 +24,19 @@ class Chunk(NamedTuple):
 
 
 class BatchSizeManager:
-    """Gère la taille du batch en fonction de la VRAM disponible."""
+    """Manages batch size based on available VRAM."""
 
-    # Estimation de la VRAM nécessaire par chunk (en GB)
-    # Basé sur l'expérience avec les modèles Whisper
-    VRAM_PER_CHUNK_GB = 0.5  # ~500 MB par chunk en parallèle
+    # Estimation of VRAM needed per chunk (in GB)
+    # Based on experience with Whisper models
+    VRAM_PER_CHUNK_GB = 0.5  # ~500 MB per chunk in parallel
 
     def __init__(self, min_batch_size: int = 1, max_batch_size: int = 4):
         """
-        Initialise le gestionnaire de batch size.
+        Initializes the batch size manager.
 
         Args:
-            min_batch_size: Taille minimale du batch
-            max_batch_size: Taille maximale du batch
+            min_batch_size: Minimum batch size
+            max_batch_size: Maximum batch size
         """
         self.min_batch_size = min_batch_size
         self.max_batch_size = max_batch_size
@@ -44,64 +44,64 @@ class BatchSizeManager:
 
     def calculate_batch_size(self, available_vram_gb: float) -> int:
         """
-        Calcule la taille optimale du batch en fonction de la VRAM disponible.
+        Calculates the optimal batch size based on available VRAM.
 
         Args:
-            available_vram_gb: VRAM disponible en GB
+            available_vram_gb: Available VRAM in GB
 
         Returns:
-            Taille du batch recommandée
+            Recommended batch size
         """
-        # Réserve 1 GB pour le modèle et le système
+        # Reserve 1 GB for model and system
         usable_vram = max(0, available_vram_gb - 1.0)
         
-        # Calcule combien de chunks peuvent être traités en parallèle
+        # Calculate how many chunks can be processed in parallel
         max_parallel_chunks = int(usable_vram / self.VRAM_PER_CHUNK_GB)
         
-        # Limite entre min et max
+        # Limit between min and max
         batch_size = max(self.min_batch_size, min(self.max_batch_size, max_parallel_chunks))
         
         logger.info(
-            f"[BatchSize] VRAM disponible: {available_vram_gb:.2f} GB, "
-            f"VRAM par chunk: {self.VRAM_PER_CHUNK_GB} GB, "
-            f"Batch size calculé: {batch_size}"
+            f"[BatchSize] Available VRAM: {available_vram_gb:.2f} GB, "
+            f"VRAM per chunk: {self.VRAM_PER_CHUNK_GB} GB, "
+            f"Calculated batch size: {batch_size}"
         )
         
         return batch_size
 
     def reduce_on_oom(self) -> int:
         """
-        Réduit la taille du batch en cas d'OOM.
+        Reduces batch size in case of OOM.
 
         Returns:
-            Nouvelle taille du batch
+            New batch size
         """
         if self.current_batch_size > self.min_batch_size:
             self.current_batch_size = max(self.min_batch_size, self.current_batch_size - 1)
-            logger.warning(f"[BatchSize] OOM détecté, réduction du batch size à {self.current_batch_size}")
+            logger.warning(f"[BatchSize] OOM detected, reducing batch size to {self.current_batch_size}")
         return self.current_batch_size
 
     def can_reduce(self) -> bool:
         """
-        Vérifie si on peut encore réduire le batch size.
+        Checks if batch size can still be reduced.
 
         Returns:
-            True si le batch size peut être réduit, False sinon
+            True if batch size can be reduced, False otherwise
         """
         return self.current_batch_size > self.min_batch_size
 
 
 class ChunkSizeManager:
-    """Gère la réduction dynamique du chunk size en cas d'OOM."""
+    """Manages dynamic chunk size reduction in case of OOM."""
 
     def __init__(self, initial_chunk_size: int, min_chunk_size: int = 30, reduction_step: int = 30):
         """
-        Initialise le gestionnaire de taille de chunk.
+        Initializes the chunk size manager.
 
         Args:
-            initial_chunk_size: Taille initiale du chunk en secondes
-            min_chunk_size: Taille minimale du chunk en secondes
-            reduction_step: Pas de réduction en cas d'OOM en secondes
+            initial_chunk_size: Initial chunk size in seconds
+            min_chunk_size: Minimum chunk size in seconds
+            reduction_step: Reduction step in case of OOM in seconds
         """
         self.current_chunk_size = initial_chunk_size
         self.min_chunk_size = min_chunk_size
@@ -109,10 +109,10 @@ class ChunkSizeManager:
 
     def reduce_on_oom(self) -> int:
         """
-        Réduit le chunk size en cas d'OOM.
+        Reduces chunk size in case of OOM.
 
         Returns:
-            Nouvelle taille du chunk en secondes
+            New chunk size in seconds
         """
         if self.current_chunk_size > self.min_chunk_size:
             self.current_chunk_size = max(self.min_chunk_size, self.current_chunk_size - self.reduction_step)
@@ -120,16 +120,16 @@ class ChunkSizeManager:
 
     def can_reduce(self) -> bool:
         """
-        Vérifie si on peut encore réduire le chunk size.
+        Checks if chunk size can still be reduced.
 
         Returns:
-            True si le chunk size peut être réduit, False sinon
+            True if chunk size can be reduced, False otherwise
         """
         return self.current_chunk_size > self.min_chunk_size
 
 
 class AudioChunker:
-    """Découpeur audio avec ffmpeg et support du batch processing."""
+    """Audio splitter with ffmpeg and batch processing support."""
 
     def __init__(self, chunk_duration: Optional[int] = None, overlap: Optional[int] = None):
         self.chunk_duration = chunk_duration if chunk_duration is not None else config.chunk_duration
@@ -139,20 +139,20 @@ class AudioChunker:
         logger.info(f"[INFO] Initial chunk size: {self.chunk_size_manager.current_chunk_size} seconds")
 
     def split_audio(self, input_path: str, start_sec: float, duration_sec: float, output_path: str):
-        """Découpe un fichier audio."""
+        """Splits an audio file."""
         split_audio_chunk(input_path, start_sec, duration_sec, output_path)
 
     def _create_chunks(self, audio_path: str, total_duration: float, temp_dir: str) -> List[Chunk]:
         """
-        Crée la liste des chunks à traiter.
+        Creates the list of chunks to process.
 
         Args:
-            audio_path: Chemin du fichier audio source
-            total_duration: Durée totale de l'audio en secondes
-            temp_dir: Répertoire temporaire pour les chunks
+            audio_path: Path to the source audio file
+            total_duration: Total audio duration in seconds
+            temp_dir: Temporary directory for chunks
 
         Returns:
-            Liste des chunks créés
+            List of created chunks
         """
         chunks = []
         chunk_start = 0.0
@@ -199,11 +199,11 @@ class AudioChunker:
         chunk: Chunk
     ) -> Tuple[List, object, Optional[str]]:
         """
-        Transcrit un seul chunk.
+        Transcribes a single chunk.
 
         Args:
-            service: Service de transcription
-            chunk: Le chunk à transcrire
+            service: Transcription service
+            chunk: The chunk to transcribe
 
         Returns:
             Tuple (segments, info, error_message)
@@ -240,12 +240,12 @@ class AudioChunker:
         max_workers: int = 2
     ) -> Tuple[List, str]:
         """
-        Transcrit plusieurs chunks en parallèle.
+        Transcribes multiple chunks in parallel.
 
         Args:
-            service: Service de transcription
-            chunks: Liste des chunks à traiter
-            max_workers: Nombre maximum de workers parallèles
+            service: Transcription service
+            chunks: List of chunks to process
+            max_workers: Maximum number of parallel workers
 
         Returns:
             Tuple (all_segments, detected_language)

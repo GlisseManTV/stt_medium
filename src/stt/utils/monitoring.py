@@ -1,1 +1,1 @@
-"""Monitoring GPU."""
+"""GPU monitoring."""

@@ -1,4 +1,4 @@
-"""Point d'entrée de l'application FastAPI."""
+"""FastAPI application entry point."""
 
 import os
 from contextlib import asynccontextmanager
@@ -12,7 +12,7 @@ VERSION_FILE = Path(__file__).resolve().parent.parent.parent / "VERSION"
 
 
 def get_version() -> str:
-    """Lit la version depuis le fichier VERSION à la racine."""
+    """Reads the version from the VERSION file at the root."""
     try:
         return VERSION_FILE.read_text().strip()
     except Exception:

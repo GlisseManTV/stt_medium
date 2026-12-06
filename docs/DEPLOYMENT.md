@@ -1,28 +1,28 @@
-# Guide de déploiement
+# Deployment Guide
 
-## Prérequis
+## Prerequisites
 
-- GPU NVIDIA avec pilote CUDA installé
-- Docker et Docker Compose (pour le déploiement containerisé)
-- `ffmpeg` installé sur le système (pour le découpage audio)
+- NVIDIA GPU with CUDA driver installed
+- Docker and Docker Compose (for containerized deployment)
+- `ffmpeg` installed on the system (for audio slicing)
 
 ---
 
-## Déploiement avec Docker Compose (recommandé)
+## Deployment with Docker Compose (recommended)
 
-### 1. Préparer la configuration
+### 1. Prepare the configuration
 
 ```bash
 cd Docker
 cp compose.template.yaml compose.yaml
 ```
 
-Adapter le fichier `compose.yaml` selon votre configuration :
+Adjust the `compose.yaml` file according to your configuration:
 
-- **Volumes** : Adapter les chemins pour les sorties et le cache Whisper.
-- **Variables d'environnement** : Voir [docs/ENV_CONFIG.md](ENV_CONFIG.md) pour les recommandations.
+- **Volumes**: Adjust paths for outputs and Whisper cache.
+- **Environment variables**: See [docs/ENV_CONFIG.md](ENV_CONFIG.md) for recommendations.
 
-Exemple minimal :
+Minimal example:
 
 ```yaml
 services:
@@ -57,35 +57,35 @@ services:
     container_name: stt-container
 ```
 
-### 2. Construire et lancer
+### 2. Build and start
 
 ```bash
 docker compose up --build -d
 ```
 
-### 3. Vérifier le fonctionnement
+### 3. Verify operation
 
 ```bash
-# Vérifier les logs
+# Check logs
 docker compose logs -f stt-whisper
 
-# Tester l'API
+# Test the API
 curl -X POST http://localhost:9200/audio/transcriptions \
   -F "file=@sample.wav"
 ```
 
 ---
 
-## Build Docker local
+## Local Docker Build
 
-Si vous préférez construire l'image manuellement :
+If you prefer to build the image manually:
 
 ```bash
 cd Docker
 docker build -t stt-whisper:local -f dockerfile .
 ```
 
-Lancer le container :
+Start the container:
 
 ```bash
 docker run -d \
@@ -105,117 +105,117 @@ docker run -d \
 
 ---
 
-## Déploiement local (sans Docker)
+## Local Deployment (without Docker)
 
 ```bash
-# Créer un environnement virtuel
+# Create a virtual environment
 python3 -m venv venv
 source venv/bin/activate
 
-# Installer les dépendances
+# Install dependencies
 pip install -r Docker/requirements.txt
 
-# Lancer le serveur
+# Start the server
 python -m src.stt.main
 ```
 
-Le serveur écoute sur `http://0.0.0.0:9200`.
+The server listens on `http://0.0.0.0:9200`.
 
 ---
 
-## Configuration des variables d'environnement
+## Environment Variables Configuration
 
-Voir [docs/ENV_CONFIG.md](ENV_CONFIG.md) pour la liste complète des variables et les recommandations selon la VRAM disponible.
+See [docs/ENV_CONFIG.md](ENV_CONFIG.md) for the complete list of variables and recommendations based on available VRAM.
 
-### Variables principales
+### Main Variables
 
-| Variable | Défaut | Description |
-|----------|--------|-------------|
-| `MODEL_SIZE` | `large-v3` | Taille du modèle Whisper |
-| `DEVICE` | `cuda` | Device (`cuda` ou `cpu`) |
-| `COMPUTE_TYPE` | `float16` | Type de calcul GPU |
-| `OUTPUT_DIR` | `/rootPath/STT_Output` | Répertoire de sortie |
-| `CHUNK_DURATION` | `300` | Durée des chunks en secondes |
-| `CHUNK_OVERLAP` | `2` | Chevauchement entre chunks |
-| `FALLBACK_TO_CPU` | `true` | Fallback CPU en cas d'OOM |
-| `MAX_RETRIES` | `3` | Nombre de tentatives |
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MODEL_SIZE` | `large-v3` | Whisper model size |
+| `DEVICE` | `cuda` | Device (`cuda` or `cpu`) |
+| `COMPUTE_TYPE` | `float16` | GPU compute type |
+| `OUTPUT_DIR` | `/rootPath/STT_Output` | Output directory |
+| `CHUNK_DURATION` | `300` | Chunk duration in seconds |
+| `CHUNK_OVERLAP` | `2` | Overlap between chunks |
+| `FALLBACK_TO_CPU` | `true` | CPU fallback in case of OOM |
+| `MAX_RETRIES` | `3` | Number of attempts |
 
 ---
 
-## Monitoring GPU
+## GPU Monitoring
 
-### Scripts de monitoring
+### Monitoring Scripts
 
-Des scripts sont fournis dans le dossier `scripts/` :
+Scripts are provided in the `scripts/` folder:
 
 | Script | Description |
 |--------|-------------|
-| `monitor-gpu.sh` | Monitoring GPU en temps réel |
-| `monitor-gpu-peak.sh` | Monitoring du pic d'utilisation GPU |
-| `monitor-transcription.sh` | Monitoring des transcriptions en cours |
+| `monitor-gpu.sh` | Real-time GPU monitoring |
+| `monitor-gpu-peak.sh` | GPU usage peak monitoring |
+| `monitor-transcription.sh` | Monitoring of ongoing transcriptions |
 
-### Monitoring manuel
+### Manual Monitoring
 
 ```bash
-# Surveillance de la mémoire GPU en temps réel
+# Real-time GPU memory monitoring
 watch -n 1 nvidia-smi
 
-# Surveillance des logs du container
+# Container logs monitoring
 docker compose logs -f stt-whisper
 ```
 
-### Métriques dans l'API
+### Metrics in the API
 
-La réponse de l'endpoint `/audio/transcriptions` inclut :
+The `/audio/transcriptions` endpoint response includes:
 
-- `gpu_peak_memory_mb` : Pic d'utilisation mémoire GPU en MB
-- `gpu_peak_timestamp` : Horodatage du pic
+- `gpu_peak_memory_mb`: GPU memory usage peak in MB
+- `gpu_peak_timestamp`: Peak timestamp
 
-Ces métriques permettent de surveiller la consommation mémoire et d'ajuster `CHUNK_DURATION` si nécessaire.
-
----
-
-## Déploiement sur serveur
-
-### Recommandations
-
-1. **VRAM 8 GB** : Utiliser `COMPUTE_TYPE=int8_float16` et `CHUNK_DURATION=300`.
-2. **VRAM < 8 GB** : Réduire `CHUNK_DURATION` à `180` ou `120`.
-3. **Fichiers très longs (> 1h)** : Utiliser `CHUNK_DURATION=120` et `FALLBACK_TO_CPU=true`.
-
-### Sécurité
-
-- Exposer l'API uniquement derrière un reverse proxy (nginx, traefik) en production.
-- Limiter la taille des fichiers uploadés au niveau du reverse proxy.
-- Utiliser HTTPS en production.
-
-### Persistance
-
-- Monter un volume pour `OUTPUT_DIR` afin de conserver les transcriptions.
-- Monter un volume pour `~/.cache/whisper` afin de ne pas re-télécharger le modèle à chaque redémarrage.
+These metrics allow you to monitor memory consumption and adjust `CHUNK_DURATION` if necessary.
 
 ---
 
-## Dépannage
+## Server Deployment
 
-### Le modèle ne se charge pas
+### Recommendations
+
+1. **VRAM 8 GB**: Use `COMPUTE_TYPE=int8_float16` and `CHUNK_DURATION=300`.
+2. **VRAM < 8 GB**: Reduce `CHUNK_DURATION` to `180` or `120`.
+3. **Very long files (> 1h)**: Use `CHUNK_DURATION=120` and `FALLBACK_TO_CPU=true`.
+
+### Security
+
+- Expose the API only behind a reverse proxy (nginx, traefik) in production.
+- Limit the size of uploaded files at the reverse proxy level.
+- Use HTTPS in production.
+
+### Persistence
+
+- Mount a volume for `OUTPUT_DIR` to preserve transcriptions.
+- Mount a volume for `~/.cache/whisper` to avoid re-downloading the model on each restart.
+
+---
+
+## Troubleshooting
+
+### The model does not load
 
 ```bash
-# Vérifier que CUDA est disponible dans le container
+# Verify that CUDA is available in the container
 docker exec stt-container python -c "import torch; print(torch.cuda.is_available())"
 ```
 
-### OOM fréquent
+### Frequent OOM
 
-- Réduire `CHUNK_DURATION` (ex : `180` ou `120`).
-- Utiliser `COMPUTE_TYPE=int8` au lieu de `float16`.
-- Vérifier que `FALLBACK_TO_CPU=true` est activé.
+- Reduce `CHUNK_DURATION` (e.g.: `180` or `120`).
+- Use `COMPUTE_TYPE=int8` instead of `float16`.
+- Verify that `FALLBACK_TO_CPU=true` is enabled.
 
-### Le serveur ne répond pas
+### The server does not respond
 
 ```bash
-# Vérifier les logs
+# Check logs
 docker compose logs stt-whisper
 
-# Vérifier que le port 9200 est libre
+# Verify that port 9200 is free
 lsof -i :9200

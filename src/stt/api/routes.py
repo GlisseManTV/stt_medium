@@ -1,4 +1,4 @@
-"""Routes FastAPI pour l'API STT."""
+"""FastAPI routes for the STT API."""
 
 import asyncio
 import hmac
@@ -24,16 +24,16 @@ from .schemas import TranscriptionResponse, Segment
 
 router = APIRouter()
 
-# Nombre d'octets lus pour la validation magic bytes (coût négligeable)
+# Number of bytes read for magic bytes validation (negligible cost)
 _MAGIC_BYTES_SAMPLE_SIZE = 64
-# Taille des chunks pour le streaming de l'upload (RAM bornée)
+# Chunk size for upload streaming (bounded RAM)
 _UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 Mo
 
 
 def _is_supported_audio_format(path: str) -> bool:
-    """Vérifie la signature binaire (magic bytes) des premiers octets du fichier.
+    """Verifies the binary signature (magic bytes) of the first bytes of the file.
 
-    Ne lit que les premiers octets du fichier (jamais le fichier entier).
+    Only reads the first bytes of the file (never the entire file).
     """
     with open(path, "rb") as f:
         header = f.read(_MAGIC_BYTES_SAMPLE_SIZE)
@@ -69,15 +69,15 @@ def _is_supported_audio_format(path: str) -> bool:
 
 
 async def verify_api_key(request: Request):
-    """Vérifie l'API key depuis X-API-Key ou Authorization Bearer."""
-    # Garde-fou : une clé vide désactiverait toute vérification
+    """Verifies the API key from X-API-Key or Authorization Bearer."""
+    # Safeguard: an empty key would disable all verification
     if not config.api_key:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="API key not configured",
         )
 
-    # Essayer d'abord X-API-Key
+    # Try X-API-Key first
     api_key = request.headers.get("x-api-key")
     if api_key:
         if hmac.compare_digest(api_key, config.api_key):
@@ -89,10 +89,10 @@ async def verify_api_key(request: Request):
                 detail="Invalid API key"
             )
     
-    # Essayer ensuite Authorization: Bearer
+    # Then try Authorization: Bearer
     auth_header = request.headers.get("authorization")
     if auth_header and auth_header.startswith("Bearer "):
-        bearer_token = auth_header[7:]  # Enlever "Bearer "
+        bearer_token = auth_header[7:]  # Remove "Bearer "
         if hmac.compare_digest(bearer_token, config.api_key):
             return bearer_token
         else:
@@ -102,7 +102,7 @@ async def verify_api_key(request: Request):
                 detail="Invalid API key"
             )
     
-    # Aucun header d'authentification trouvé
+    # No authentication header found
     print(f"[ERROR] Missing API key (X-API-Key or Authorization: Bearer)")
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -156,7 +156,7 @@ def get_transcription_service() -> TranscriptionService:
 @router.post(
     "/audio/transcriptions",
     response_model=TranscriptionResponse,
-    summary="Transcrire un fichier audio",
+    summary="Transcribe an audio file",
     dependencies=[Depends(verify_api_key)],
 )
 async def transcribe(
@@ -168,15 +168,15 @@ async def transcribe(
 
     Uses chunked transcription for files longer than CHUNK_DURATION seconds.
     """
-    # Save uploaded file to a temporary path (streaming, RAM bornée)
+    # Save uploaded file to a temporary path (streaming, bounded RAM)
     fd, filename = tempfile.mkstemp(prefix=f"temp_{uuid.uuid4()}_", suffix=".wav")
     os.close(fd)
 
     async def _process_request():
-        """Upload streaming + transcription + écriture du résultat."""
-        # Streaming par chunks (1 Mo) : pas de chargement complet en RAM,
-        # pas de plafond de taille (meetings longs supportés).
-        # Le compteur sert uniquement aux logs/metrics (aucun rejet).
+        """Upload streaming + transcription + result writing."""
+        # Streaming by chunks (1 MB): no full load in RAM,
+        # no size limit (long meetings supported).
+        # The counter is only used for logs/metrics (no rejection).
         total_size = 0
         with open(filename, "wb") as f:
             while True:
@@ -187,7 +187,7 @@ async def transcribe(
                 total_size += len(chunk)
         print(f"[INFO] Upload received: {total_size / (1024 * 1024):.2f} MB")
 
-        # Validation magic bytes : lecture des premiers octets uniquement
+        # Magic bytes validation: read first bytes only
         if not _is_supported_audio_format(filename):
             raise HTTPException(
                 status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
@@ -251,14 +251,14 @@ async def transcribe(
             os.makedirs(output_dir, exist_ok=True)
 
             current_datetime = datetime.now().strftime("%y%m%d_%H%M")
-            # Assainir le nom de fichier (anti path traversal)
+            # Sanitize filename (anti path traversal)
             safe_name = Path(file.filename or "").name
             safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", safe_name)[:255]
             original_basename = os.path.splitext(safe_name)[0]
             output_filename = f"{current_datetime}_{original_basename}.txt"
             output_path = os.path.join(output_dir, output_filename)
 
-            # Vérifier que le chemin final reste dans le répertoire de sortie
+            # Verify that the final path remains in the output directory
             if not os.path.realpath(output_path).startswith(
                 os.path.realpath(output_dir) + os.sep
             ):
@@ -291,7 +291,7 @@ async def transcribe(
             raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
 
     try:
-        # Timeout configurable sur l'upload + traitement (anti-DoS par connexion lente)
+        # Configurable timeout on upload + processing (anti-DoS by slow connection)
         result = await asyncio.wait_for(
             _process_request(), timeout=config.upload_timeout_seconds
         )
@@ -332,9 +332,9 @@ async def transcribe(
     )
 
 
-@router.get("/version", summary="Version de l'application")
+@router.get("/version", summary="Application version")
 async def get_version():
-    """Retourne la version de l'application lue depuis le fichier VERSION."""
+    """Returns the application version read from the VERSION file."""
     version_file = Path(__file__).resolve().parent.parent.parent.parent / "VERSION"
     try:
         version = version_file.read_text().strip()
