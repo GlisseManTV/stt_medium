@@ -1,5 +1,5 @@
 from faster_whisper import WhisperModel, BatchedInferencePipeline, available_models, download_model
-from fastapi import FastAPI, File, UploadFile, Form
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException
 from fastapi.responses import JSONResponse
 from datetime import datetime
 from time import perf_counter
@@ -7,58 +7,276 @@ import uvicorn
 import os
 import uuid
 import sys
+import tempfile
+import torch
+import wave
 
 app = FastAPI()
 
-MODEL_SIZE_ENV = os.getenv("MODEL_SIZE", "large")
+# Configuration environment variables
+MODEL_SIZE_ENV = os.getenv("MODEL_SIZE", "large-v3")
 DEVICE_ENV = os.getenv("DEVICE", "cuda")
 COMPUTE_TYPE_ENV = os.getenv("COMPUTE_TYPE", "float16")
+COMPUTE_TYPE_FALLBACK = os.getenv("COMPUTE_TYPE_FALLBACK", "int8")
 OUTPUT_DIR_ENV = os.getenv("OUTPUT_DIR", "/rootPath/STT_Output")
 BATCH_SIZE_ENV = os.getenv("BATCH_SIZE", None)
+CHUNK_DURATION = int(os.getenv("CHUNK_DURATION", 300))  # 5 minutes default
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", 2))  # 2 seconds overlap
+FALLBACK_TO_CPU = os.getenv("FALLBACK_TO_CPU", "true").lower() == "true"
+MAX_RETRIES = int(os.getenv("MAX_RETRIES", 3))
+
+
+def get_audio_duration(filepath: str) -> float:
+    """Get audio duration in seconds using wave module."""
+    try:
+        with wave.open(filepath, 'rb') as wf:
+            frames = wf.getnframes()
+            rate = wf.getframerate()
+            return frames / rate
+    except Exception:
+        # Fallback: try with faster-whisper's internal decoder
+        try:
+            from faster_whisper.audio import decode_audio
+            audio = decode_audio(filepath, sampling_rate=16000)
+            return len(audio) / 16000
+        except Exception:
+            return 0.0
+
+
+def split_audio_chunk(input_path: str, start_sec: float, duration_sec: float, output_path: str):
+    """Split audio file into a chunk using ffmpeg via subprocess."""
+    import subprocess
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", input_path,
+        "-ss", str(start_sec),
+        "-t", str(duration_sec),
+        "-ar", "16000",
+        "-ac", "1",
+        output_path
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed: {result.stderr}")
+
+
+def clear_gpu_memory():
+    """Clear GPU memory cache."""
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+
+
+def transcribe_with_retry(model, audio_path, chunk_start=0.0, chunk_duration=None):
+    """
+    Transcribe audio with OOM retry logic and CPU fallback.
+    
+    Returns: (segments_list, info)
+    """
+    last_error = None
+    
+    for attempt in range(MAX_RETRIES):
+        try:
+            # Attempt 1-2: Try with current compute type on GPU
+            if attempt < 2:
+                segments_gen, info = model.transcribe(
+                    audio_path,
+                    beam_size=5,
+                    log_progress=True,
+                    multilingual=True,
+                    language=None
+                )
+                # Consume generator into list (fixes the double-consumption bug)
+                segments = list(segments_gen)
+                return segments, info
+            
+            # Attempt 3: Fallback to CPU with int8 if enabled
+            if FALLBACK_TO_CPU and DEVICE_ENV == "cuda":
+                print(f"[WARNING] OOM detected, falling back to CPU with {COMPUTE_TYPE_FALLBACK}")
+                clear_gpu_memory()
+                
+                # Create CPU model with int8
+                cpu_model = WhisperModel(
+                    MODEL_SIZE_ENV,
+                    device="cpu",
+                    compute_type=COMPUTE_TYPE_FALLBACK
+                )
+                
+                segments_gen, info = cpu_model.transcribe(
+                    audio_path,
+                    beam_size=5,
+                    log_progress=True,
+                    multilingual=True,
+                    language=None
+                )
+                segments = list(segments_gen)
+                
+                # Clean up CPU model
+                del cpu_model
+                clear_gpu_memory()
+                
+                return segments, info
+            
+            raise RuntimeError("All transcription attempts failed")
+            
+        except RuntimeError as e:
+            error_msg = str(e).lower()
+            if "out of memory" in error_msg or "cuda" in error_msg:
+                last_error = e
+                print(f"[WARNING] Attempt {attempt + 1}/{MAX_RETRIES} failed with OOM: {e}")
+                clear_gpu_memory()
+                
+                # Reduce batch size for next attempt if using batched pipeline
+                if BATCH_SIZE_ENV is not None:
+                    global BATCH_SIZE_ENV
+                    old_batch = int(BATCH_SIZE_ENV)
+                    BATCH_SIZE_ENV = str(max(1, old_batch // 2))
+                    print(f"[INFO] Reduced batch size to {BATCH_SIZE_ENV}")
+            else:
+                raise
+    
+    raise last_error or RuntimeError("Transcription failed after all retries")
+
+
+def transcribe_chunked(model, audio_path, total_duration):
+    """
+    Transcribe long audio in chunks to prevent OOM.
+    
+    Args:
+        model: WhisperModel instance
+        audio_path: Path to audio file
+        total_duration: Total audio duration in seconds
+    
+    Returns: (all_segments, info)
+    """
+    all_segments = []
+    chunk_start = 0.0
+    chunk_idx = 0
+    
+    # Use temporary directory for chunks
+    with tempfile.TemporaryDirectory() as temp_dir:
+        while chunk_start < total_duration:
+            # Calculate chunk boundaries
+            remaining = total_duration - chunk_start
+            current_chunk_duration = min(CHUNK_DURATION, remaining)
+            
+            # Add overlap for previous chunk (except first)
+            if chunk_idx > 0:
+                chunk_start_with_overlap = max(0, chunk_start - CHUNK_OVERLAP)
+                current_chunk_duration += CHUNK_OVERLAP
+            else:
+                chunk_start_with_overlap = chunk_start
+            
+            chunk_path = os.path.join(temp_dir, f"chunk_{chunk_idx}.wav")
+            
+            print(f"[INFO] Processing chunk {chunk_idx + 1}: {chunk_start_with_overlap:.1f}s - {chunk_start_with_overlap + current_chunk_duration:.1f}s")
+            
+            try:
+                # Split audio chunk
+                split_audio_chunk(audio_path, chunk_start_with_overlap, current_chunk_duration, chunk_path)
+                
+                # Transcribe chunk with retry logic
+                segments, info = transcribe_with_retry(model, chunk_path)
+                
+                # Adjust segment timestamps to account for chunk offset
+                for segment in segments:
+                    segment.start += chunk_start_with_overlap
+                    segment.end += chunk_start_with_overlap
+                    all_segments.append(segment)
+                
+                print(f"[INFO] Chunk {chunk_idx + 1} completed: {len(segments)} segments")
+                
+            except Exception as e:
+                print(f"[ERROR] Chunk {chunk_idx + 1} failed: {e}")
+                # Continue with next chunk rather than failing completely
+                if chunk_idx == 0:
+                    raise  # Fail completely if first chunk fails
+            
+            finally:
+                # Clean up chunk file
+                if os.path.exists(chunk_path):
+                    os.remove(chunk_path)
+                
+                # Clear GPU memory between chunks
+                clear_gpu_memory()
+            
+            # Move to next chunk
+            chunk_start += CHUNK_DURATION
+            chunk_idx += 1
+    
+    # Create a mock info object with aggregated data
+    class AggregatedInfo:
+        def __init__(self, duration, language):
+            self.duration = duration
+            self.language = language
+    
+    language = all_segments[0].language if all_segments else "unknown"
+    info = AggregatedInfo(total_duration, language)
+    
+    return all_segments, info
+
 
 def test_available_models():
     models = available_models()
     assert isinstance(models, list)
     assert "tiny" in models
 
-model = WhisperModel(MODEL_SIZE_ENV, device=DEVICE_ENV, compute_type=COMPUTE_TYPE_ENV)
+
+# Load model at startup with error handling
+try:
+    model = WhisperModel(MODEL_SIZE_ENV, device=DEVICE_ENV, compute_type=COMPUTE_TYPE_ENV)
+    print(f"[INFO] Model {MODEL_SIZE_ENV} loaded on {DEVICE_ENV} with {COMPUTE_TYPE_ENV}")
+except Exception as e:
+    print(f"[ERROR] Failed to load model: {e}")
+    # Try fallback to CPU with int8
+    if DEVICE_ENV == "cuda":
+        print("[INFO] Attempting fallback to CPU with int8...")
+        try:
+            model = WhisperModel(MODEL_SIZE_ENV, device="cpu", compute_type="int8")
+            DEVICE_ENV = "cpu"
+            COMPUTE_TYPE_ENV = "int8"
+            print(f"[INFO] Fallback successful: Model loaded on CPU with int8")
+        except Exception as e2:
+            print(f"[ERROR] Fallback failed: {e2}")
+            raise
+
 
 @app.post("/audio/transcriptions")
 async def transcribe(file: UploadFile = File(...), model_name: str = Form("whisper-1")):
+    # Save uploaded file
     filename = f"temp_{uuid.uuid4()}.wav"
+    content = await file.read()
     with open(filename, "wb") as f:
-        f.write(await file.read())
+        f.write(content)
 
     try:
         start_time = perf_counter()
-        batch_size_val = int(BATCH_SIZE_ENV) if BATCH_SIZE_ENV is not None else None
-
-        if batch_size_val is not None:
-            print("Batch size:", batch_size_val)
-            batched_model = BatchedInferencePipeline(model=model)
-            segments_gen, info = batched_model.transcribe(
-                filename,
-                beam_size=5,
-                batch_size=batch_size_val,
-                log_progress=True,
-                multilingual=True                 
-            )
+        
+        # Get audio duration
+        duration = get_audio_duration(filename)
+        print(f"[INFO] Audio duration: {duration:.2f} seconds")
+        
+        # Determine if chunking is needed
+        if duration > CHUNK_DURATION:
+            print(f"[INFO] Audio exceeds {CHUNK_DURATION}s, using chunked transcription")
+            segments, info = transcribe_chunked(model, filename, duration)
         else:
-            print("Batching: No")
-            segments_gen, info = model.transcribe(
-                filename,
-                beam_size=5,
-                log_progress=True,
-                multilingual=True 
-            )
-        text = "".join([segment.text for segment in segments_gen])
-        segments = list(segments_gen)
+            print(f"[INFO] Audio within limits, using direct transcription")
+            segments, info = transcribe_with_retry(model, filename)
+        
+        # Build text from segments
+        text = "".join([segment.text for segment in segments])
         processing_time = perf_counter() - start_time
         
+        # Clear GPU memory after transcription
+        clear_gpu_memory()
+        
         header = (
-            f"Used model      : {model}\n"
-            f"Audio duration         : {info.duration:.2f} sec\n"
-            f"Nr of char: {len(text)}\n"
+            f"Used model      : {MODEL_SIZE_ENV}\n"
+            f"Device          : {DEVICE_ENV}\n"
+            f"Compute type    : {COMPUTE_TYPE_ENV}\n"
+            f"Audio duration  : {info.duration:.2f} sec\n"
+            f"Nr of char      : {len(text)}\n"
             f"Treatment duration: {processing_time:.2f} sec\n"
             f"{'-'*40}\n\n"
         )
@@ -75,13 +293,22 @@ async def transcribe(file: UploadFile = File(...), model_name: str = Form("whisp
             f.write(header)
             f.write(text)
 
+    except Exception as e:
+        print(f"[ERROR] Transcription failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
+    
     finally:
-        os.remove(filename)
+        # Clean up temporary file
+        if os.path.exists(filename):
+            os.remove(filename)
 
     return JSONResponse(content={
         "text": text,
-        "language": info.language
+        "language": info.language,
+        "duration": info.duration,
+        "processing_time": processing_time
     })
+
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=9200)
