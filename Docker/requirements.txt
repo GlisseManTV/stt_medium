@@ -3,3 +3,4 @@ fastapi
 uvicorn
 pydantic
 python-multipart
+torch>=2.0.0

@@ -363,3 +363,12 @@ MigrationBackup/
 FodyWeavers.xsd
 /.gitattributes
 /.gitignore
+
+# Compose personnel (contient les variables spécifiques)
+Docker/compose.yaml
+
+# Dossiers de déploiement (générés par export-deploy.sh)
+deploy_*/
+
+# Fichier d'environnement (contient les secrets)
+.env

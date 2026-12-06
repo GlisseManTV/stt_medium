@@ -1,0 +1,1 @@
+"""Package STT Whisper."""
