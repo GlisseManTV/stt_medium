@@ -13,7 +13,7 @@ RUN apt-get update && \
     ffmpeg && \
     rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
+COPY Docker/requirements.txt .
 
 RUN python3 -m venv /app/venv && \
     pip install --no-cache-dir -U pip setuptools wheel && \

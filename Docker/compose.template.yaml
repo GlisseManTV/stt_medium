@@ -7,7 +7,7 @@ services:
   stt-whisper:
     build:
       context: .
-      dockerfile: dockerfile
+      dockerfile: Docker/dockerfile
     image: stt-whisper:local
     deploy:
       resources:
