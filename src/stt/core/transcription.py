@@ -1,19 +1,23 @@
 """Logique de transcription avec gestion OOM."""
 
-from typing import List, Tuple, Optional
+from typing import List, Tuple, Optional, TYPE_CHECKING
 
 from faster_whisper import WhisperModel
 
 from ..config import config
 from .memory import clear_gpu_memory, GPUMemoryMonitor
 
+if TYPE_CHECKING:
+    from .chunking import ChunkSizeManager
+
 
 class TranscriptionService:
     """Service de transcription avec retry logic et fallback."""
 
-    def __init__(self, model: WhisperModel):
+    def __init__(self, model: WhisperModel, chunk_size_manager: Optional["ChunkSizeManager"] = None):
         self.model = model
         self.gpu_monitor = GPUMemoryMonitor()
+        self.chunk_size_manager = chunk_size_manager
 
     def transcribe_with_retry(
         self,
@@ -84,6 +88,12 @@ class TranscriptionService:
                     if batch_size is not None:
                         batch_size = max(1, batch_size // 2)
                         print(f"[INFO] Reduced batch size to {batch_size}")
+                    
+                    # Reduce chunk size if manager is available
+                    if self.chunk_size_manager is not None and self.chunk_size_manager.can_reduce():
+                        old_size = self.chunk_size_manager.current_chunk_size
+                        new_size = self.chunk_size_manager.reduce_on_oom()
+                        print(f"[WARNING] OOM detected, reducing chunk size from {old_size} to {new_size} seconds")
                 else:
                     raise
 

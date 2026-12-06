@@ -15,6 +15,7 @@ mock_torch.cuda.is_available.return_value = False
 sys.modules['torch'] = mock_torch
 
 from src.stt.core.transcription import TranscriptionService
+from src.stt.core.chunking import ChunkSizeManager
 from src.stt.config import config
 
 # Importer WhisperModel après le mock
@@ -208,6 +209,65 @@ class TestTranscriptionServiceTranscribeWithRetry:
             segments, info = service.transcribe_with_retry("audio.wav")
 
         # Vérifier les résultats
+        assert len(segments) == 1
+
+
+class TestTranscriptionServiceWithChunkSizeManager:
+    """Tests pour TranscriptionService avec ChunkSizeManager."""
+
+    @patch("src.stt.core.transcription.clear_gpu_memory")
+    def test_init_with_chunk_size_manager(self, mock_clear_gpu):
+        """Test initialisation avec ChunkSizeManager."""
+        mock_model = Mock(spec=MockWhisperModel)
+        chunk_manager = ChunkSizeManager(300)
+
+        service = TranscriptionService(mock_model, chunk_size_manager=chunk_manager)
+
+        assert service.chunk_size_manager == chunk_manager
+        assert service.chunk_size_manager.current_chunk_size == 300
+
+    @patch("src.stt.core.transcription.clear_gpu_memory")
+    def test_init_without_chunk_size_manager(self, mock_clear_gpu):
+        """Test initialisation sans ChunkSizeManager."""
+        mock_model = Mock(spec=MockWhisperModel)
+
+        service = TranscriptionService(mock_model)
+
+        assert service.chunk_size_manager is None
+
+    @patch("src.stt.core.transcription.clear_gpu_memory")
+    def test_oom_reduces_chunk_size_with_manager(self, mock_clear_gpu):
+        """Test que l'OOM réduit le chunk size quand un manager est fourni."""
+        mock_model = Mock(spec=MockWhisperModel)
+        chunk_manager = ChunkSizeManager(300, min_chunk_size=30)
+
+        # Premier appel lève OOM, deuxième réussit
+        mock_model.transcribe.side_effect = [
+            RuntimeError("CUDA out of memory"),
+            ([Mock()], Mock()),
+        ]
+
+        service = TranscriptionService(mock_model, chunk_size_manager=chunk_manager)
+        segments, info = service.transcribe_with_retry("audio.wav")
+
+        # Vérifier que le chunk size a été réduit
+        assert chunk_manager.current_chunk_size == 270
+
+    @patch("src.stt.core.transcription.clear_gpu_memory")
+    def test_oom_does_not_reduce_chunk_size_without_manager(self, mock_clear_gpu):
+        """Test que l'OOM ne réduit pas le chunk size sans manager."""
+        mock_model = Mock(spec=MockWhisperModel)
+
+        # Premier appel lève OOM, deuxième réussit
+        mock_model.transcribe.side_effect = [
+            RuntimeError("CUDA out of memory"),
+            ([Mock()], Mock()),
+        ]
+
+        service = TranscriptionService(mock_model)
+        segments, info = service.transcribe_with_retry("audio.wav")
+
+        # Devrait réussir sans erreur
         assert len(segments) == 1
 
 

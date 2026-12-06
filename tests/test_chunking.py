@@ -16,8 +16,78 @@ mock_faster_whisper = MagicMock()
 mock_faster_whisper.WhisperModel = MagicMock
 sys.modules['faster_whisper'] = mock_faster_whisper
 
-from src.stt.core.chunking import AudioChunker
+from src.stt.core.chunking import AudioChunker, ChunkSizeManager
 from src.stt.core.transcription import TranscriptionService
+
+
+class TestChunkSizeManager:
+    """Tests pour ChunkSizeManager."""
+
+    def test_init_with_defaults(self):
+        """Test initialisation avec valeurs par défaut."""
+        manager = ChunkSizeManager(300)
+
+        assert manager.current_chunk_size == 300
+        assert manager.min_chunk_size == 30
+        assert manager.reduction_step == 30
+
+    def test_init_with_custom_values(self):
+        """Test initialisation avec valeurs personnalisées."""
+        manager = ChunkSizeManager(120, min_chunk_size=20, reduction_step=15)
+
+        assert manager.current_chunk_size == 120
+        assert manager.min_chunk_size == 20
+        assert manager.reduction_step == 15
+
+    def test_reduce_on_oom(self):
+        """Test réduction en cas d'OOM."""
+        manager = ChunkSizeManager(300)
+
+        new_size = manager.reduce_on_oom()
+
+        assert new_size == 270
+        assert manager.current_chunk_size == 270
+
+    def test_reduce_on_oom_multiple_times(self):
+        """Test réduction multiple en cas d'OOM."""
+        manager = ChunkSizeManager(300)
+
+        manager.reduce_on_oom()  # 300 -> 270
+        manager.reduce_on_oom()  # 270 -> 240
+        new_size = manager.reduce_on_oom()  # 240 -> 210
+
+        assert new_size == 210
+        assert manager.current_chunk_size == 210
+
+    def test_reduce_on_oom_at_minimum(self):
+        """Test réduction à la taille minimum."""
+        manager = ChunkSizeManager(60, min_chunk_size=30)
+
+        manager.reduce_on_oom()  # 60 -> 30
+        new_size = manager.reduce_on_oom()  # Should stay at 30
+
+        assert new_size == 30
+        assert manager.current_chunk_size == 30
+
+    def test_can_reduce_true(self):
+        """Test can_reduce quand on peut encore réduire."""
+        manager = ChunkSizeManager(300, min_chunk_size=30)
+
+        assert manager.can_reduce() == True
+
+    def test_can_reduce_false_at_minimum(self):
+        """Test can_reduce quand on est au minimum."""
+        manager = ChunkSizeManager(30, min_chunk_size=30)
+
+        assert manager.can_reduce() == False
+
+    def test_can_reduce_false_after_reduction_to_minimum(self):
+        """Test can_reduce après réduction jusqu'au minimum."""
+        manager = ChunkSizeManager(60, min_chunk_size=30)
+
+        manager.reduce_on_oom()  # 60 -> 30
+
+        assert manager.can_reduce() == False
 
 
 class TestAudioChunkerInit:
