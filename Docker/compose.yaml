@@ -1,5 +1,12 @@
+# Compose pour build local avec docker compose up --build
+# Usage: docker compose up --build -d
+
 services:
   stt-whisper:
+    build:
+      context: .
+      dockerfile: dockerfile
+    image: stt-whisper:local
     deploy:
       resources:
         reservations:
@@ -17,8 +24,8 @@ services:
       - COMPUTE_TYPE=int8_float16
       - OUTPUT_DIR=/output
       - BATCH_SIZE=2
-      # Nouvelles variables pour la gestion mémoire GPU
-      - CHUNK_DURATION=300          # 5 minutes par chunk (réduire à 180 si OOM persiste)
+      # Variables pour la gestion mémoire GPU
+      - #CHUNK_DURATION=300          # 5 minutes par chunk (réduire à 180 si OOM persiste)
       - CHUNK_OVERLAP=2             # 2 secondes de chevauchement entre chunks
       - COMPUTE_TYPE_FALLBACK=int8  # Fallback CPU en int8 (réduit mémoire de ~50%)
       - FALLBACK_TO_CPU=true        # Active le fallback automatique vers CPU
@@ -27,5 +34,4 @@ services:
       - /mnt/Nvme_Apps/Faster_Whisper/Output:/output
       - ~/.cache/whisper:/root/.cache/whisper
     container_name: stt-container
-    image: ghcr.io/glissemantv/stt-medium:dev-latest
 networks: {}

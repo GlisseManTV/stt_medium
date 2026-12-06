@@ -363,3 +363,6 @@ MigrationBackup/
 FodyWeavers.xsd
 /.gitattributes
 /.gitignore
+
+# Compose personnel (contient les variables spécifiques)
+Docker/compose.yaml

@@ -220,6 +220,7 @@ def transcribe_chunked(model, audio_path, total_duration):
     all_segments = []
     chunk_start = 0.0
     chunk_idx = 0
+    detected_language = "unknown"
     
     # Use temporary directory for chunks
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -244,7 +245,11 @@ def transcribe_chunked(model, audio_path, total_duration):
                 split_audio_chunk(audio_path, chunk_start_with_overlap, current_chunk_duration, chunk_path)
                 
                 # Transcribe chunk with retry logic
-                segments, info = transcribe_with_retry(model, chunk_path)
+                segments, chunk_info = transcribe_with_retry(model, chunk_path)
+                
+                # Store language from first chunk
+                if chunk_idx == 0:
+                    detected_language = chunk_info.language
                 
                 # Adjust segment timestamps to account for chunk offset
                 for segment in segments:
@@ -278,8 +283,7 @@ def transcribe_chunked(model, audio_path, total_duration):
             self.duration = duration
             self.language = language
     
-    language = all_segments[0].language if all_segments else "unknown"
-    info = AggregatedInfo(total_duration, language)
+    info = AggregatedInfo(total_duration, detected_language)
     
     return all_segments, info
 

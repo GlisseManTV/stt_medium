@@ -1,0 +1,49 @@
+# Compose template pour STT Whisper
+# Copiez ce fichier vers compose.yaml et adaptez les variables selon votre configuration
+#
+# Usage: docker compose up --build -d
+
+services:
+  stt-whisper:
+    build:
+      context: .
+      dockerfile: dockerfile
+    image: stt-whisper:local
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities:
+                - gpu
+    ports:
+      - 9200:9200
+    restart: always
+    environment:
+      # === Configuration du modèle ===
+      - MODEL_SIZE=large-v3              # Taille du modèle : tiny, base, small, medium, large-v3
+      - DEVICE=cuda                      # Device : cuda (GPU) ou cpu
+      - COMPUTE_TYPE=int8_float16        # Type de calcul : float16, int8_float16, int8
+      
+      # === Configuration sortie ===
+      - OUTPUT_DIR=/output               # Répertoire de sortie dans le container
+      - BATCH_SIZE=2                     # Taille du batch (réduire si OOM)
+      
+      # === Gestion mémoire GPU (prévention OOM) ===
+      - CHUNK_DURATION=300               # Durée des chunks en secondes (300 = 5 min)
+                                         # Réduire à 180 (3 min) ou 120 (2 min) si OOM persiste
+                                         # Laisser vide pour calcul automatique selon VRAM
+      - CHUNK_OVERLAP=2                  # Chevauchement entre chunks (secondes)
+      - COMPUTE_TYPE_FALLBACK=int8       # Type de calcul en fallback CPU
+      - FALLBACK_TO_CPU=true             # Active le fallback automatique vers CPU si OOM
+      - MAX_RETRIES=3                    # Nombre de tentatives avant fallback CPU
+      
+      # === Volumes (à adapter selon votre système) ===
+      # - /chemin/vers/vos/outputs:/output
+      # - ~/.cache/whisper:/root/.cache/whisper
+    volumes:
+      - ./output:/output
+      - ~/.cache/whisper:/root/.cache/whisper
+    container_name: stt-container
+networks: {}
