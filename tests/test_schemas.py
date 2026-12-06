@@ -144,9 +144,9 @@ class TestVerifyApiKey:
         
         # Mock request avec header X-API-Key
         request = Mock()
-        request.headers = {}
+        request.headers = {"x-api-key": "secret-key"}
         
-        result = asyncio.run(verify_api_key(request, "secret-key"))
+        result = asyncio.run(verify_api_key(request))
         assert result == "secret-key"
 
     def test_verify_api_key_valid_bearer_token(self):
@@ -163,7 +163,7 @@ class TestVerifyApiKey:
         request = Mock()
         request.headers = {"authorization": "Bearer secret-key"}
         
-        result = asyncio.run(verify_api_key(request, None))
+        result = asyncio.run(verify_api_key(request))
         assert result == "secret-key"
 
     def test_verify_api_key_invalid_x_api_key(self):
@@ -179,10 +179,10 @@ class TestVerifyApiKey:
         
         # Mock request avec header X-API-Key invalide
         request = Mock()
-        request.headers = {}
+        request.headers = {"x-api-key": "wrong-key"}
         
         with pytest.raises(HTTPException) as exc_info:
-            asyncio.run(verify_api_key(request, "wrong-key"))
+            asyncio.run(verify_api_key(request))
 
         assert exc_info.value.status_code == 401
         assert exc_info.value.detail == "Invalid API key"
@@ -203,7 +203,7 @@ class TestVerifyApiKey:
         request.headers = {"authorization": "Bearer wrong-key"}
         
         with pytest.raises(HTTPException) as exc_info:
-            asyncio.run(verify_api_key(request, None))
+            asyncio.run(verify_api_key(request))
 
         assert exc_info.value.status_code == 401
         assert exc_info.value.detail == "Invalid API key"
@@ -224,7 +224,31 @@ class TestVerifyApiKey:
         request.headers = {}
         
         with pytest.raises(HTTPException) as exc_info:
-            asyncio.run(verify_api_key(request, None))
+            asyncio.run(verify_api_key(request))
 
         assert exc_info.value.status_code == 401
         assert exc_info.value.detail == "Missing API key (X-API-Key or Authorization: Bearer)"
+
+    def test_verify_api_key_empty_config_key(self):
+        """Test avec config.api_key vide : doit refuser (500)."""
+        pytest.importorskip("fastapi")
+        import asyncio
+        from unittest.mock import Mock
+        from fastapi import HTTPException
+        from src.stt.api.routes import verify_api_key
+        from src.stt.config import config
+
+        original_key = config.api_key
+        try:
+            config.api_key = ""
+
+            request = Mock()
+            request.headers = {"x-api-key": "whatever"}
+
+            with pytest.raises(HTTPException) as exc_info:
+                asyncio.run(verify_api_key(request))
+
+            assert exc_info.value.status_code == 500
+            assert exc_info.value.detail == "API key not configured"
+        finally:
+            config.api_key = original_key

@@ -14,7 +14,15 @@
 
 | Variable | Défaut | Description |
 |----------|--------|-------------|
-| `API_KEY` | `""` | Clé API requise dans l'en-tête `X-API-Key` pour accéder à l'endpoint `/audio/transcriptions`. Si vide, aucune vérification n'est effectuée. |
+| `API_KEY` | *(obligatoire)* | Clé API **obligatoire** requise dans l'en-tête `X-API-Key` (ou `Authorization: Bearer`) pour accéder à l'endpoint `/audio/transcriptions`. Si elle est vide ou absente, l'API refuse toute requête (erreur 500). |
+
+> **Sécurité** : `API_KEY` doit être définie uniquement dans le fichier `.env` (chargé via `env_file` dans le compose). Elle ne doit jamais être définie dans le `compose.yaml`.
+
+## Variables d'exploitation
+
+| Variable | Défaut | Description |
+|----------|--------|-------------|
+| `UPLOAD_TIMEOUT_SECONDS` | `3600` | Timeout (en secondes) appliqué à l'upload + traitement de chaque requête de transcription. Protège contre les connexions lentes/abandonnées (DoS) sans limiter la taille des fichiers. |
 
 ## Variables existantes (inchangées)
 

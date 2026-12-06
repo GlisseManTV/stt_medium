@@ -19,6 +19,7 @@ class STTConfig:
     fallback_to_cpu: bool = os.getenv("FALLBACK_TO_CPU", "true").lower() == "true"
     max_retries: int = int(os.getenv("MAX_RETRIES", 3))
     api_key: str = os.getenv("API_KEY", "")
+    upload_timeout_seconds: int = int(os.getenv("UPLOAD_TIMEOUT_SECONDS", 3600))
 
 
 config = STTConfig()

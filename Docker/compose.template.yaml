@@ -20,6 +20,10 @@ services:
     ports:
       - 9200:9200
     restart: always
+    # La clé API (API_KEY) est définie uniquement dans le .env
+    # (à la racine du dossier de déploiement, cf. docs/ENV_CONFIG.md)
+    env_file:
+      - .env
     environment:
       # === Configuration du modèle ===
       - MODEL_SIZE=large-v3              # Taille du modèle : tiny, base, small, medium, large-v3
@@ -38,7 +42,7 @@ services:
       - COMPUTE_TYPE_FALLBACK=int8       # Type de calcul en fallback CPU
       - FALLBACK_TO_CPU=true             # Active le fallback automatique vers CPU si OOM
       - MAX_RETRIES=3                    # Nombre de tentatives avant fallback CPU
-      - API_KEY=${API_KEY:-your-default-api-key-here}
+      # API_KEY : définie uniquement dans le .env (env_file ci-dessus)
       
       # === Volumes (à adapter selon votre système) ===
       # - /chemin/vers/vos/outputs:/output
