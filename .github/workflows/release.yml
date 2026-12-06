@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v2
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract version from tag
+        id: version
+        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          file: ./Docker/dockerfile
+          push: true
+          tags: |
+            ghcr.io/glissemantv/stt-medium:${{ steps.version.outputs.VERSION }}
+            ghcr.io/glissemantv/stt-medium:latest
+
+      - name: Create GitHub Release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ github.ref_name }}
+          release_name: Release ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          body: |
+            ## STT Whisper ${{ github.ref_name }}
+
+            ### Changements
+            - Refactoring complet avec architecture modulaire
+            - Chunking adaptatif pour gérer les OOM
+            - Batch processing pour optimiser les performances
+            - Monitoring GPU intégré
+            - Authentification API key (X-API-Key et Authorization Bearer)
+            - Transcription avec timestamps précis
+
+            ### Docker Image
+            ```bash
+            docker pull ghcr.io/glissemantv/stt-medium:${{ github.ref_name }}

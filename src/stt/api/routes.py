@@ -331,3 +331,14 @@ async def transcribe(
         }
     )
 
+
+@router.get("/version", summary="Version de l'application")
+async def get_version():
+    """Retourne la version de l'application lue depuis le fichier VERSION."""
+    version_file = Path(__file__).resolve().parent.parent.parent.parent / "VERSION"
+    try:
+        version = version_file.read_text().strip()
+    except Exception:
+        version = "unknown"
+    return {"version": version}
+

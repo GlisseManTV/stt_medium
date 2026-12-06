@@ -1,5 +1,8 @@
 # STT Whisper API
 
+![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)
+![GitHub release](https://img.shields.io/github/v/release/glissemantv/stt-medium)
+
 Service FastAPI de transcription audio basée sur [faster-whisper](https://github.com/SYSTRAN/faster-whisper), avec chunking adaptatif et gestion OOM (Out Of Memory) pour les GPU à mémoire limitée.
 
 ## 📌 Fonctionnalités
