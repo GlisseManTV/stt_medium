@@ -1,0 +1,94 @@
+"""Logique de transcription avec gestion OOM."""
+
+from typing import List, Tuple, Optional
+
+from faster_whisper import WhisperModel
+
+from ..config import config
+from .memory import clear_gpu_memory, GPUMemoryMonitor
+
+
+class TranscriptionService:
+    """Service de transcription avec retry logic et fallback."""
+
+    def __init__(self, model: WhisperModel):
+        self.model = model
+        self.gpu_monitor = GPUMemoryMonitor()
+
+    def transcribe_with_retry(
+        self,
+        audio_path: str,
+        chunk_start: float = 0.0,
+        chunk_duration: Optional[float] = None,
+    ) -> Tuple[List, object]:
+        """
+        Transcribe audio with OOM retry logic and CPU fallback.
+
+        Returns: (segments_list, info)
+        """
+        last_error = None
+        batch_size = config.batch_size
+
+        for attempt in range(config.max_retries):
+            try:
+                # Attempt 1-2: Try with current compute type on GPU
+                if attempt < 2:
+                    segments_gen, info = self.model.transcribe(
+                        audio_path,
+                        beam_size=5,
+                        log_progress=True,
+                        multilingual=True,
+                        language=None,
+                    )
+                    # Consume generator into list (fixes the double-consumption bug)
+                    segments = list(segments_gen)
+                    return segments, info
+
+                # Attempt 3: Fallback to CPU with int8 if enabled
+                if config.fallback_to_cpu and config.device == "cuda":
+                    print(f"[WARNING] OOM detected, falling back to CPU with {config.compute_type_fallback}")
+                    clear_gpu_memory()
+
+                    # Create CPU model with int8
+                    cpu_model = WhisperModel(
+                        config.model_size,
+                        device="cpu",
+                        compute_type=config.compute_type_fallback,
+                    )
+
+                    segments_gen, info = cpu_model.transcribe(
+                        audio_path,
+                        beam_size=5,
+                        log_progress=True,
+                        multilingual=True,
+                        language=None,
+                    )
+                    segments = list(segments_gen)
+
+                    # Clean up CPU model
+                    del cpu_model
+                    clear_gpu_memory()
+
+                    return segments, info
+
+                raise RuntimeError("All transcription attempts failed")
+
+            except RuntimeError as e:
+                error_msg = str(e).lower()
+                if "out of memory" in error_msg or "cuda" in error_msg:
+                    last_error = e
+                    print(f"[WARNING] Attempt {attempt + 1}/{config.max_retries} failed with OOM: {e}")
+                    clear_gpu_memory()
+
+                    # Reduce batch size for next attempt if using batched pipeline
+                    if batch_size is not None:
+                        batch_size = max(1, batch_size // 2)
+                        print(f"[INFO] Reduced batch size to {batch_size}")
+                else:
+                    raise
+
+        raise last_error or RuntimeError("Transcription failed after all retries")
+
+    def transcribe(self, audio_path: str) -> Tuple[List, object]:
+        """Transcrit un fichier audio avec gestion OOM."""
+        return self.transcribe_with_retry(audio_path)

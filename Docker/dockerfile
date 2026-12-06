@@ -5,7 +5,7 @@ ENV PATH="/app/venv/bin:$PATH"
 
 WORKDIR /app
 
-RUN mkdir -p /rootPath
+RUN mkdir -p /rootPath /output
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -19,9 +19,9 @@ RUN python3 -m venv /app/venv && \
     pip install --no-cache-dir -U pip setuptools wheel && \
     pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY src/ ./src/
 
 EXPOSE 9200
 
-CMD ["uvicorn", "STT_output:app", "--host", "0.0.0.0", "--port", "9200"]
+CMD ["uvicorn", "src.stt.main:app", "--host", "0.0.0.0", "--port", "9200"]
 

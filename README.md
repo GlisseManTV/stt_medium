@@ -1,97 +1,157 @@
-﻿# Audio Transcription API with Whisper
+# STT Whisper API
 
-This project provides a FastAPI-based service to transcribe audio files using the **Whisper** model from OpenAI, powered by the `faster-whisper` library for improved performance.
+Service FastAPI de transcription audio basée sur [faster-whisper](https://github.com/SYSTRAN/faster-whisper), avec chunking adaptatif et gestion OOM (Out Of Memory) pour les GPU à mémoire limitée.
 
-## 📌 Features
-- Real-time transcription of audio files (WAV format)
-- Supports multiple Whisper models (e.g., `tiny`, `medium`)
-- GPU acceleration via CUDA and `float16` precision
-- Output includes transcribed text and detected language
-- Saves transcription results to a timestamped `.txt` file
-- Lightweight and scalable for deployment
+## 📌 Fonctionnalités
 
-## 🛠️ Requirements
+- Transcription audio en temps réel (WAV)
+- Support multi-langues avec détection automatique
+- Chunking adaptatif pour les fichiers audio longs (> `CHUNK_DURATION` secondes)
+- Gestion OOM : retry automatique, fallback CPU avec `int8`, nettoyage mémoire GPU
+- Monitoring du pic d'utilisation mémoire GPU
+- Accélération CUDA avec `float16` / `int8_float16`
+- Sauvegarde des résultats dans un fichier `.txt` horodaté avec métadonnées
+- API REST documentée (OpenAPI/Swagger)
+
+## 📂 Structure du projet
+
+```
+stt_medium/
+├── src/
+│   └── stt/
+│       ├── main.py              # Point d'entrée FastAPI
+│       ├── config.py            # Configuration centralisée (dataclass)
+│       ├── api/
+│       │   ├── routes.py        # Routes FastAPI (/audio/transcriptions)
+│       │   └── schemas.py       # Modèles Pydantic (réponses API)
+│       ├── core/
+│       │   ├── chunking.py      # Découpage audio en chunks (AudioChunker)
+│       │   ├── memory.py        # Gestion mémoire GPU (GPUMemoryMonitor, clear_gpu_memory)
+│       │   └── transcription.py # Service de transcription avec retry/fallback
+│       ├── models/
+│       │   └── whisper.py       # Wrapper WhisperModel
+│       └── utils/
+│           ├── audio.py         # Utilitaires audio (durée, découpage ffmpeg)
+│           └── monitoring.py    # Monitoring
+├── Docker/
+│   ├── dockerfile               # Image Docker (CUDA 12.3.2)
+│   ├── compose.template.yaml    # Template Docker Compose
+│   └── requirements.txt         # Dépendances Python
+├── docs/
+│   ├── API.md                   # Documentation de l'API
+│   ├── DEPLOYMENT.md            # Guide de déploiement
+│   └── ENV_CONFIG.md            # Configuration des variables d'environnement
+├── scripts/
+│   ├── monitor-gpu.sh           # Monitoring GPU
+│   ├── monitor-gpu-peak.sh      # Monitoring pic GPU
+│   └── monitor-transcription.sh # Monitoring transcription
+└── tests/
+    ├── test_audio.py            # Tests utilitaires audio
+    ├── test_chunking.py         # Tests chunking
+    ├── test_memory.py           # Tests gestion mémoire
+    └── test_transcription.py    # Tests transcription
+```
+
+## 🛠️ Prérequis
+
 - Python 3.8+
-- `fastapi`, `uvicorn`, `faster-whisper`, `tqdm`, `numpy`, `torch`, `torchvision`, `torchaudio`
-- NVIDIA GPU with CUDA support (recommended for best performance)
+- GPU NVIDIA avec CUDA (recommandé) — fallback CPU possible
+- `ffmpeg` (pour le découpage audio)
+- Dépendances : `fastapi`, `uvicorn`, `faster-whisper`, `torch`, `pydantic`, `python-multipart`
 
 ## 📦 Installation
+
+### Installation locale
+
 ```bash
-pip install fastapi uvicorn faster-whisper tqdm
+# Cloner le projet
+git clone <repo-url>
+cd stt_medium
+
+# Créer un environnement virtuel
+python3 -m venv venv
+source venv/bin/activate
+
+# Installer les dépendances
+pip install -r Docker/requirements.txt
+
+# Lancer le serveur
+python -m src.stt.main
 ```
 
-## 🚀 Running the Server
-1. Save the provided Python script as `main.py` (or similar).
-2. Run the server:
-   ```bash
-   python main.py
-   ```
-3. The API will be available at `http://0.0.0.0:9200`
+Le serveur est accessible sur `http://0.0.0.0:9200`.
 
-## 📤 API Endpoint
-### POST `/audio/transcriptions`
-Transcribes an uploaded audio file.
+### Installation avec Docker
 
-#### Parameters
-| Parameter | Type | Required | Description |
-|----------|------|----------|-------------|
-| `file` | `File` | ✅ | Audio file in WAV format (max 256 MB) |
-| `model_name` | `string` | ❌ | Model name (default: `whisper-1`, uses `medium` internally) |
-
-#### Request Example (using curl)
 ```bash
-curl -X POST http://0.0.0.0:9200/audio/transcriptions \
+cd Docker
+
+# Copier le template de compose
+cp compose.template.yaml compose.yaml
+
+# Adapter les variables d'environnement dans compose.yaml (voir docs/ENV_CONFIG.md)
+
+# Construire et lancer
+docker compose up --build -d
+```
+
+Le serveur est accessible sur `http://localhost:9200`.
+
+## 🚀 Utilisation
+
+### Exemple avec curl
+
+```bash
+curl -X POST http://localhost:9200/audio/transcriptions \
   -F "file=@sample.wav" \
-  -F "model_name=medium"
+  -F "model_name=whisper-1"
 ```
 
-#### Response (JSON)
+### Exemple avec Python (requests)
+
+```python
+import requests
+
+url = "http://localhost:9200/audio/transcriptions"
+
+with open("sample.wav", "rb") as f:
+    files = {"file": ("sample.wav", f, "audio/wav")}
+    data = {"model_name": "whisper-1"}
+    response = requests.post(url, files=files, data=data)
+
+print(response.json())
+```
+
+### Réponse
+
 ```json
 {
-  "text": "Hello, this is a test audio file.",
-  "language": "en"
+  "text": "Bonjour le monde.",
+  "language": "fr",
+  "duration": 12.34,
+  "processing_time": 3.21,
+  "gpu_peak_memory_mb": 1024.56,
+  "gpu_peak_timestamp": "14:32:01.234"
 }
 ```
 
-## 📂 Output Files
-Transcriptions are saved in the `STT_output` directory with the following naming pattern:
-```
-YYMMDD_HHMM_original_filename.txt
-```
-Example: `251006_1005_sample.txt`
+## 📄 Documentation
 
-The output includes:
-- Model used
-- Audio duration
-- Character count
-- Processing time
-- Transcribed text
-
-## ⚙️ Model Configuration
-The current implementation uses the `medium` model with:
-- `device="cuda"` → GPU acceleration
-- `compute_type="float16"` → Mixed precision for speed
-
-> 💡 Tip: For faster inference on CPU, use `tiny` or `base` models.
-
-## 🧪 Testing
-Run the test to verify available models:
-```python
-from faster_whisper import available_models
-print(available_models())
-```
+- [API](docs/API.md) — Documentation complète de l'endpoint `/audio/transcriptions`
+- [Déploiement](docs/DEPLOYMENT.md) — Guide de déploiement Docker et serveur
+- [Configuration](docs/ENV_CONFIG.md) — Variables d'environnement et recommandations
 
 ## 📌 Notes
-- The temporary file is automatically deleted after processing.
-- The service does not store files permanently.
-- Suitable for batch processing or real-time transcription in applications.
+
+- Les fichiers audio temporaires sont supprimés après traitement.
+- Les transcriptions sont sauvegardées dans `OUTPUT_DIR/STT_output/` avec le format `YYMMDD_HHMM_original_filename.txt`.
+- Pour les fichiers longs, le chunking adaptatif découpe l'audio en segments de `CHUNK_DURATION` secondes avec un chevauchement de `CHUNK_OVERLAP` secondes.
+- En cas d'OOM GPU, le service réessaie automatiquement puis bascule sur CPU avec `int8` si `FALLBACK_TO_CPU=true`.
 
 ## 📄 License
+
 MIT License
 
 ---
 
-*Built with ❤️ using `faster-whisper` and `FastAPI`.*
-
-[1] https://github.com/SYSTRAN/faster-whisper
-[2] https://github.com/openai/whisper
+*Construit avec ❤️ using `faster-whisper` et `FastAPI`.*

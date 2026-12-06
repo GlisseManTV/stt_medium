@@ -45,12 +45,29 @@ FALLBACK_TO_CPU=true
 
 ## Exemple d'utilisation avec Docker
 
+### Docker Compose (recommandé)
+
+```bash
+cd Docker
+cp compose.template.yaml compose.yaml
+# Adapter compose.yaml selon votre configuration
+docker compose up --build -d
+```
+
+### Docker run
+
 ```bash
 docker run -d \
+  --gpus all \
   -e MODEL_SIZE=large-v3 \
   -e DEVICE=cuda \
-  -e COMPUTE_TYPE=float16 \
+  -e COMPUTE_TYPE=int8_float16 \
   -e CHUNK_DURATION=300 \
+  -e CHUNK_OVERLAP=2 \
   -e FALLBACK_TO_CPU=true \
+  -e MAX_RETRIES=3 \
+  -v ./output:/output \
+  -v ~/.cache/whisper:/root/.cache/whisper \
   -p 9200:9200 \
+  --name stt-container \
   votre-image-stt
