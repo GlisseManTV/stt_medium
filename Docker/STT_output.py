@@ -1,7 +1,6 @@
-from faster_whisper import WhisperModel
+from faster_whisper import WhisperModel, BatchedInferencePipeline, available_models, download_model
 from fastapi import FastAPI, File, UploadFile, Form
 from fastapi.responses import JSONResponse
-from tqdm import tqdm
 from datetime import datetime
 from time import perf_counter
 import uvicorn
@@ -11,15 +10,18 @@ import sys
 
 app = FastAPI()
 
-from faster_whisper import available_models, download_model
-
+MODEL_SIZE_ENV = os.getenv("MODEL_SIZE", "large")
+DEVICE_ENV = os.getenv("DEVICE", "cuda")
+COMPUTE_TYPE_ENV = os.getenv("COMPUTE_TYPE", "float16")
+OUTPUT_DIR_ENV = os.getenv("OUTPUT_DIR", "/rootPath/STT_Output")
+BATCH_SIZE_ENV = os.getenv("BATCH_SIZE", None)
 
 def test_available_models():
     models = available_models()
     assert isinstance(models, list)
     assert "tiny" in models
 
-model = WhisperModel("medium", device="cuda", compute_type="float16")
+model = WhisperModel(MODEL_SIZE_ENV, device=DEVICE_ENV, compute_type=COMPUTE_TYPE_ENV)
 
 @app.post("/audio/transcriptions")
 async def transcribe(file: UploadFile = File(...), model_name: str = Form("whisper-1")):
@@ -29,20 +31,39 @@ async def transcribe(file: UploadFile = File(...), model_name: str = Form("whisp
 
     try:
         start_time = perf_counter()
-        segments_gen, info = model.transcribe(filename, beam_size=5)
+        batch_size_val = int(BATCH_SIZE_ENV) if BATCH_SIZE_ENV is not None else None
+
+        if batch_size_val is not None:
+            print("Batch size:", batch_size_val)
+            batched_model = BatchedInferencePipeline(model=model)
+            segments_gen, info = batched_model.transcribe(
+                filename,
+                beam_size=5,
+                batch_size=batch_size_val,
+                log_progress=True,
+                multilingual=True                 
+            )
+        else:
+            print("Batching: No")
+            segments_gen, info = model.transcribe(
+                filename,
+                beam_size=5,
+                log_progress=True,
+                multilingual=True 
+            )
+        text = "".join([segment.text for segment in segments_gen])
         segments = list(segments_gen)
-        text = "".join([segment.text for segment in tqdm(segments, desc="Transcription", unit="segment", file=sys.stdout, ascii=True)])
         processing_time = perf_counter() - start_time
         
         header = (
-            f"Modèle utilisé      : {model}\n"
-            f"Durée audio         : {info.duration:.2f} secondes\n"
-            f"Nombre de caractères: {len(text)}\n"
-            f"Temps de traitement : {processing_time:.2f} secondes\n"
+            f"Used model      : {model}\n"
+            f"Audio duration         : {info.duration:.2f} sec\n"
+            f"Nr of char: {len(text)}\n"
+            f"Treatment duration: {processing_time:.2f} sec\n"
             f"{'-'*40}\n\n"
-)
+        )
 
-        output_dir = os.path.join(os.path.dirname(__file__), "STT_output")
+        output_dir = os.path.join(OUTPUT_DIR_ENV, "STT_output")
         os.makedirs(output_dir, exist_ok=True)
 
         current_datetime = datetime.now().strftime("%y%m%d_%H%M")
