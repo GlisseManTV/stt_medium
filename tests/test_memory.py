@@ -13,6 +13,7 @@ from src.stt.core.memory import (
     get_gpu_vram_gb,
     calculate_optimal_chunk_size,
     clear_gpu_memory,
+    get_process_gpu_memory_mb,
     GPUMemoryMonitor,
 )
 
@@ -160,6 +161,58 @@ class TestClearGpuMemory:
         mock_synchronize.assert_called_once()
 
 
+class TestGetProcessGpuMemoryMb:
+    """Tests pour get_process_gpu_memory_mb()."""
+
+    @patch("src.stt.core.memory.subprocess.run")
+    def test_returns_memory_for_current_process(self, mock_run):
+        """Test que la fonction retourne la mémoire pour le processus actuel."""
+        import os
+        mock_result = Mock()
+        mock_result.returncode = 0
+        mock_result.stdout = f"{os.getpid()}, 1234.56\n"
+        mock_run.return_value = mock_result
+
+        result = get_process_gpu_memory_mb()
+
+        assert result == 1234.56
+        mock_run.assert_called_once()
+
+    @patch("src.stt.core.memory.subprocess.run")
+    def test_returns_zero_when_process_not_found(self, mock_run):
+        """Test que la fonction retourne 0 quand le processus n'est pas trouvé."""
+        mock_result = Mock()
+        mock_result.returncode = 0
+        mock_result.stdout = "99999, 500.0\n"  # Different PID
+        mock_run.return_value = mock_result
+
+        result = get_process_gpu_memory_mb(pid=12345)
+
+        assert result == 0.0
+
+    @patch("src.stt.core.memory.subprocess.run")
+    def test_returns_zero_on_error(self, mock_run):
+        """Test que la fonction retourne 0 en cas d'erreur."""
+        mock_run.side_effect = Exception("nvidia-smi not found")
+
+        result = get_process_gpu_memory_mb()
+
+        assert result == 0.0
+
+    @patch("src.stt.core.memory.subprocess.run")
+    def test_handles_multiple_processes(self, mock_run):
+        """Test avec plusieurs processus GPU."""
+        import os
+        mock_result = Mock()
+        mock_result.returncode = 0
+        mock_result.stdout = f"1111, 100.0\n{os.getpid()}, 200.0\n2222, 300.0\n"
+        mock_run.return_value = mock_result
+
+        result = get_process_gpu_memory_mb()
+
+        assert result == 200.0
+
+
 class TestGPUMemoryMonitor:
     """Tests pour GPUMemoryMonitor."""
 
@@ -173,9 +226,9 @@ class TestGPUMemoryMonitor:
         assert monitor.thread is None
 
     @patch("src.stt.core.memory.time.sleep")
-    @patch("src.stt.core.memory.torch.cuda.memory_allocated", return_value=1024**2)  # 1 MB
+    @patch("src.stt.core.memory.get_process_gpu_memory_mb", return_value=1.0)  # 1 MB
     @patch("src.stt.core.memory.torch.cuda.is_available", return_value=True)
-    def test_start_and_stop_monitoring(self, mock_is_available, mock_allocated, mock_sleep):
+    def test_start_and_stop_monitoring(self, mock_is_available, mock_get_mem, mock_sleep):
         """Test start et stop du monitoring."""
         monitor = GPUMemoryMonitor()
 
@@ -195,18 +248,18 @@ class TestGPUMemoryMonitor:
         assert peak_memory >= 0
 
     @patch("src.stt.core.memory.time.sleep")
-    @patch("src.stt.core.memory.torch.cuda.memory_allocated")
+    @patch("src.stt.core.memory.get_process_gpu_memory_mb")
     @patch("src.stt.core.memory.torch.cuda.is_available", return_value=True)
-    def test_peak_detection(self, mock_is_available, mock_allocated, mock_sleep):
+    def test_peak_detection(self, mock_is_available, mock_get_mem, mock_sleep):
         """Test la détection du peak memory."""
         monitor = GPUMemoryMonitor()
 
-        # Simuler des valeurs de mémoire croissantes
-        mock_allocated.side_effect = [
-            1024**2,   # 1 MB
-            2 * 1024**2,  # 2 MB
-            3 * 1024**2,  # 3 MB (peak)
-            2 * 1024**2,  # 2 MB
+        # Simuler des valeurs de mémoire croissantes (en MB)
+        mock_get_mem.side_effect = [
+            1.0,  # 1 MB
+            2.0,  # 2 MB
+            3.0,  # 3 MB (peak)
+            2.0,  # 2 MB
         ]
 
         # Simuler des appels de sleep pour permettre au thread de tourner
@@ -222,7 +275,7 @@ class TestGPUMemoryMonitor:
         peak_memory, peak_timestamp = monitor.stop()
 
         # Le peak devrait être 3 MB
-        assert peak_memory == 3 * 1024**2 / (1024**2)  # Convertir en MB
+        assert peak_memory == 3.0
         assert peak_timestamp is not None
 
     @patch("src.stt.core.memory.torch.cuda.is_available", return_value=False)

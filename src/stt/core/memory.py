@@ -2,10 +2,39 @@
 
 import threading
 import time
+import subprocess
+import os
 from datetime import datetime
 from typing import Tuple, Optional
 
 import torch
+
+
+def get_process_gpu_memory_mb(pid: int = None) -> float:
+    """Get GPU memory used by a process in MB."""
+    if pid is None:
+        pid = os.getpid()
+    
+    try:
+        # Utiliser nvidia-smi pour récupérer la mémoire du processus
+        result = subprocess.run(
+            ['nvidia-smi', '--query-compute-apps=pid,used_memory', '--format=csv,noheader,nounits'],
+            capture_output=True,
+            text=True,
+            timeout=1
+        )
+        
+        if result.returncode == 0:
+            for line in result.stdout.strip().split('\n'):
+                if line:
+                    parts = line.split(', ')
+                    if len(parts) == 2:
+                        proc_pid, mem_mb = parts
+                        if int(proc_pid) == pid:
+                            return float(mem_mb)
+        return 0.0
+    except Exception:
+        return 0.0
 
 
 def get_gpu_vram_gb() -> float:
@@ -124,8 +153,8 @@ class GPUMemoryMonitor:
         """Monitor GPU memory usage."""
         while self.monitoring:
             if torch.cuda.is_available():
-                # Get current memory allocated by this process
-                current_memory = torch.cuda.memory_allocated(0) / (1024**2)  # Convert to MB
+                # Get current GPU memory used by this process via nvidia-smi
+                current_memory = get_process_gpu_memory_mb()
 
                 if current_memory > self.peak_memory_mb:
                     self.peak_memory_mb = current_memory
