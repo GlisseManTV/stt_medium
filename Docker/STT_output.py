@@ -20,10 +20,78 @@ COMPUTE_TYPE_ENV = os.getenv("COMPUTE_TYPE", "float16")
 COMPUTE_TYPE_FALLBACK = os.getenv("COMPUTE_TYPE_FALLBACK", "int8")
 OUTPUT_DIR_ENV = os.getenv("OUTPUT_DIR", "/rootPath/STT_Output")
 BATCH_SIZE_ENV = os.getenv("BATCH_SIZE", None)
-CHUNK_DURATION = int(os.getenv("CHUNK_DURATION", 300))  # 5 minutes default
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", 2))  # 2 seconds overlap
 FALLBACK_TO_CPU = os.getenv("FALLBACK_TO_CPU", "true").lower() == "true"
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", 3))
+
+
+def get_gpu_vram_gb() -> float:
+    """Get total GPU VRAM in GB. Returns 0 if no GPU available."""
+    if torch.cuda.is_available():
+        return torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    return 0.0
+
+
+def calculate_optimal_chunk_size(vram_gb: float, model_size: str) -> int:
+    """
+    Calculate optimal chunk size in seconds based on available VRAM.
+    
+    Args:
+        vram_gb: Total GPU VRAM in GB
+        model_size: Model size name (e.g., 'large-v3', 'medium', 'small')
+    
+    Returns:
+        Optimal chunk duration in seconds (bounded between 60s and 600s)
+    """
+    # Model memory requirements in GB
+    model_memory_map = {
+        "large-v3": 4.5,  # int8_float16
+        "large-v2": 4.0,
+        "medium": 2.5,
+        "small": 1.5,
+        "base": 1.0,
+        "tiny": 0.5,
+    }
+    
+    # Get model memory, default to 2.5 GB if unknown
+    model_memory = model_memory_map.get(model_size, 2.5)
+    
+    # Calculate available VRAM (80% of total minus model memory)
+    available_vram = vram_gb * 0.8 - model_memory
+    
+    # If no available VRAM, use minimum chunk size
+    if available_vram <= 0:
+        return 60
+    
+    # Approximation: 1 minute of audio ≈ 150 MB VRAM
+    # Convert available VRAM to MB and calculate minutes
+    available_vram_mb = available_vram * 1024
+    estimated_minutes = available_vram_mb / 150
+    
+    # Convert to seconds and apply bounds
+    chunk_seconds = estimated_minutes * 60
+    chunk_seconds = max(60, min(600, chunk_seconds))
+    
+    # Round to nearest 30 seconds
+    chunk_seconds = round(chunk_seconds / 30) * 30
+    
+    return int(chunk_seconds)
+
+
+# Calculate optimal chunk size based on VRAM
+gpu_vram_gb = get_gpu_vram_gb()
+if gpu_vram_gb > 0:
+    calculated_chunk_size = calculate_optimal_chunk_size(gpu_vram_gb, MODEL_SIZE_ENV)
+    print(f"[INFO] GPU VRAM: {gpu_vram_gb:.2f} GB")
+    print(f"[INFO] Calculated optimal chunk size: {calculated_chunk_size}s")
+else:
+    calculated_chunk_size = 300  # Default 5 minutes for CPU
+    print(f"[INFO] No GPU detected, using default chunk size: {calculated_chunk_size}s")
+
+# Use CHUNK_DURATION env var if set, otherwise use calculated size
+CHUNK_DURATION = int(os.getenv("CHUNK_DURATION", calculated_chunk_size))
+if os.getenv("CHUNK_DURATION"):
+    print(f"[INFO] Using CHUNK_DURATION from environment: {CHUNK_DURATION}s")
 
 
 def get_audio_duration(filepath: str) -> float:
@@ -73,6 +141,7 @@ def transcribe_with_retry(model, audio_path, chunk_start=0.0, chunk_duration=Non
     
     Returns: (segments_list, info)
     """
+    global BATCH_SIZE_ENV
     last_error = None
     
     for attempt in range(MAX_RETRIES):
@@ -128,7 +197,6 @@ def transcribe_with_retry(model, audio_path, chunk_start=0.0, chunk_duration=Non
                 
                 # Reduce batch size for next attempt if using batched pipeline
                 if BATCH_SIZE_ENV is not None:
-                    global BATCH_SIZE_ENV
                     old_batch = int(BATCH_SIZE_ENV)
                     BATCH_SIZE_ENV = str(max(1, old_batch // 2))
                     print(f"[INFO] Reduced batch size to {BATCH_SIZE_ENV}")
