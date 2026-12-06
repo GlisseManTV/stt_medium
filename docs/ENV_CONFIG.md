@@ -1,42 +1,42 @@
-# Configuration des variables d'environnement
+# Environment Variables Configuration
 
-## Variables pour la gestion mémoire GPU
+## Variables for GPU Memory Management
 
-| Variable | Défaut | Description |
-|----------|--------|-------------|
-| `CHUNK_DURATION` | `300` | Durée des chunks en secondes (300 = 5 min). Réduire à `180` (3 min) si OOM persiste. |
-| `CHUNK_OVERLAP` | `2` | Chevauchement entre chunks en secondes pour éviter de couper les phrases. |
-| `COMPUTE_TYPE_FALLBACK` | `int8` | Type de calcul utilisé en fallback CPU. `int8` réduit la mémoire de ~50%. |
-| `FALLBACK_TO_CPU` | `true` | Active le fallback automatique vers CPU si OOM GPU. Mettre `false` pour désactiver. |
-| `MAX_RETRIES` | `3` | Nombre de tentatives avant fallback CPU. |
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CHUNK_DURATION` | `300` | Chunk duration in seconds (300 = 5 min). Reduce to `180` (3 min) if OOM persists. |
+| `CHUNK_OVERLAP` | `2` | Overlap between chunks in seconds to avoid cutting sentences. |
+| `COMPUTE_TYPE_FALLBACK` | `int8` | Compute type used in CPU fallback. `int8` reduces memory by ~50%. |
+| `FALLBACK_TO_CPU` | `true` | Enables automatic fallback to CPU if GPU OOM. Set to `false` to disable. |
+| `MAX_RETRIES` | `3` | Number of attempts before CPU fallback. |
 
-## Variables d'authentification
+## Authentication Variables
 
-| Variable | Défaut | Description |
-|----------|--------|-------------|
-| `API_KEY` | *(obligatoire)* | Clé API **obligatoire** requise dans l'en-tête `X-API-Key` (ou `Authorization: Bearer`) pour accéder à l'endpoint `/audio/transcriptions`. Si elle est vide ou absente, l'API refuse toute requête (erreur 500). |
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `API_KEY` | *(required)* | **Required** API key required in the `X-API-Key` header (or `Authorization: Bearer`) to access the `/audio/transcriptions` endpoint. If empty or missing, the API rejects any request (error 500). |
 
-> **Sécurité** : `API_KEY` doit être définie uniquement dans le fichier `.env` (chargé via `env_file` dans le compose). Elle ne doit jamais être définie dans le `compose.yaml`.
+> **Security**: `API_KEY` must be defined only in the `.env` file (loaded via `env_file` in compose). It must never be defined in the `compose.yaml`.
 
-## Variables d'exploitation
+## Operational Variables
 
-| Variable | Défaut | Description |
-|----------|--------|-------------|
-| `UPLOAD_TIMEOUT_SECONDS` | `3600` | Timeout (en secondes) appliqué à l'upload + traitement de chaque requête de transcription. Protège contre les connexions lentes/abandonnées (DoS) sans limiter la taille des fichiers. |
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `UPLOAD_TIMEOUT_SECONDS` | `3600` | Timeout (in seconds) applied to upload + processing of each transcription request. Protects against slow/abandoned connections (DoS) without limiting file size. |
 
-## Variables existantes (inchangées)
+## Existing Variables (unchanged)
 
-| Variable | Défaut | Description |
-|----------|--------|-------------|
-| `MODEL_SIZE` | `large-v3` | Taille du modèle Whisper. |
-| `DEVICE` | `cuda` | Device d'exécution (`cuda` ou `cpu`). |
-| `COMPUTE_TYPE` | `float16` | Type de calcul GPU (`float16`, `int8`, `int8_float16`). |
-| `OUTPUT_DIR` | `/rootPath/STT_Output` | Répertoire de sortie des transcriptions. |
-| `BATCH_SIZE` | `None` | Taille du batch pour `BatchedInferencePipeline`. |
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MODEL_SIZE` | `large-v3` | Whisper model size. |
+| `DEVICE` | `cuda` | Execution device (`cuda` or `cpu`). |
+| `COMPUTE_TYPE` | `float16` | GPU compute type (`float16`, `int8`, `int8_float16`). |
+| `OUTPUT_DIR` | `/rootPath/STT_Output` | Output directory for transcriptions. |
+| `BATCH_SIZE` | `None` | Batch size for `BatchedInferencePipeline`. |
 
-## Recommandations pour 8 GB VRAM
+## Recommendations for 8 GB VRAM
 
-### Configuration par défaut (recommandée)
+### Default Configuration (recommended)
 ```bash
 CHUNK_DURATION=300
 CHUNK_OVERLAP=2
@@ -45,26 +45,26 @@ COMPUTE_TYPE_FALLBACK=int8
 FALLBACK_TO_CPU=true
 ```
 
-### Si OOM persiste
+### If OOM Persists
 ```bash
-CHUNK_DURATION=180  # Réduire à 3 minutes
-COMPUTE_TYPE=int8   # Utiliser int8 directement sur GPU
+CHUNK_DURATION=180  # Reduce to 3 minutes
+COMPUTE_TYPE=int8   # Use int8 directly on GPU
 ```
 
-### Pour fichiers très longs (> 1h)
+### For Very Long Files (> 1h)
 ```bash
-CHUNK_DURATION=120  # 2 minutes par chunk
+CHUNK_DURATION=120  # 2 minutes per chunk
 FALLBACK_TO_CPU=true
 ```
 
-## Exemple d'utilisation avec Docker
+## Usage Example with Docker
 
-### Docker Compose (recommandé)
+### Docker Compose (recommended)
 
 ```bash
 cd Docker
 cp compose.template.yaml compose.yaml
-# Adapter compose.yaml selon votre configuration
+# Adjust compose.yaml according to your configuration
 docker compose up --build -d
 ```
 
@@ -84,4 +84,4 @@ docker run -d \
   -v ~/.cache/whisper:/root/.cache/whisper \
   -p 9200:9200 \
   --name stt-container \
-  votre-image-stt
+  your-stt-image

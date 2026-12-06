@@ -1,4 +1,4 @@
-"""Utilitaires audio."""
+"""Audio utilities."""
 
 import subprocess
 import wave
@@ -24,10 +24,10 @@ def get_audio_duration(filepath: str) -> float:
 def split_audio_chunk(input_path: str, start_sec: float, duration_sec: float, output_path: str):
     """Split audio file into a chunk using ffmpeg via subprocess.
     
-    Optimisations:
-    - -threads 0: Utilise tous les cœurs CPU disponibles
-    - -preset ultrafast: Optimise pour la vitesse (décodage/encodage plus rapide)
-    - Format WAV: Optimal pour Whisper (non compressé, pas de perte, décodage rapide)
+    Optimizations:
+    - -threads 0: Uses all available CPU cores
+    - -preset ultrafast: Optimized for speed (faster decoding/encoding)
+    - WAV format: Optimal for Whisper (uncompressed, lossless, fast decoding)
     """
     cmd = [
         "ffmpeg", "-y",

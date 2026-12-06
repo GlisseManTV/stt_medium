@@ -1,4 +1,4 @@
-"""Gestion mémoire GPU."""
+"""GPU memory management."""
 
 import threading
 import time
@@ -16,7 +16,7 @@ def get_process_gpu_memory_mb(pid: int = None) -> float:
         pid = os.getpid()
     
     try:
-        # Utiliser nvidia-smi pour récupérer la mémoire du processus
+        # Use nvidia-smi to retrieve process memory
         result = subprocess.run(
             ['nvidia-smi', '--query-compute-apps=pid,used_memory', '--format=csv,noheader,nounits'],
             capture_output=True,

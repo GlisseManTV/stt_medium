@@ -3,106 +3,106 @@
 ![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)
 ![GitHub release](https://img.shields.io/github/v/release/glissemantv/stt-medium)
 
-Service FastAPI de transcription audio basée sur [faster-whisper](https://github.com/SYSTRAN/faster-whisper), avec chunking adaptatif et gestion OOM (Out Of Memory) pour les GPU à mémoire limitée.
+FastAPI audio transcription service based on [faster-whisper](https://github.com/SYSTRAN/faster-whisper), with adaptive chunking and OOM (Out Of Memory) management for GPU with limited memory.
 
-## 📌 Fonctionnalités
+## 📌 Features
 
-- Transcription audio en temps réel (WAV)
-- Support multi-langues avec détection automatique
-- Chunking adaptatif pour les fichiers audio longs (> `CHUNK_DURATION` secondes)
-- Gestion OOM : retry automatique, fallback CPU avec `int8`, nettoyage mémoire GPU
-- Monitoring du pic d'utilisation mémoire GPU
-- Accélération CUDA avec `float16` / `int8_float16`
-- Sauvegarde des résultats dans un fichier `.txt` horodaté avec métadonnées
-- API REST documentée (OpenAPI/Swagger)
+- Real-time audio transcription (WAV)
+- Multi-language support with automatic detection
+- Adaptive chunking for long audio files (> `CHUNK_DURATION` seconds)
+- OOM management: automatic retry, CPU fallback with `int8`, GPU memory cleanup
+- GPU memory usage peak monitoring
+- CUDA acceleration with `float16` / `int8_float16`
+- Results saved in timestamped `.txt` file with metadata
+- Documented REST API (OpenAPI/Swagger)
 
-## 📂 Structure du projet
+## 📂 Project Structure
 
 ```
 stt_medium/
 ├── src/
 │   └── stt/
-│       ├── main.py              # Point d'entrée FastAPI
-│       ├── config.py            # Configuration centralisée (dataclass)
+│       ├── main.py              # FastAPI entry point
+│       ├── config.py            # Centralized configuration (dataclass)
 │       ├── api/
-│       │   ├── routes.py        # Routes FastAPI (/audio/transcriptions)
-│       │   └── schemas.py       # Modèles Pydantic (réponses API)
+│       │   ├── routes.py        # FastAPI routes (/audio/transcriptions)
+│       │   └── schemas.py       # Pydantic models (API responses)
 │       ├── core/
-│       │   ├── chunking.py      # Découpage audio en chunks (AudioChunker)
-│       │   ├── memory.py        # Gestion mémoire GPU (GPUMemoryMonitor, clear_gpu_memory)
-│       │   └── transcription.py # Service de transcription avec retry/fallback
+│       │   ├── chunking.py      # Audio chunking (AudioChunker)
+│       │   ├── memory.py        # GPU memory management (GPUMemoryMonitor, clear_gpu_memory)
+│       │   └── transcription.py # Transcription service with retry/fallback
 │       ├── models/
-│       │   └── whisper.py       # Wrapper WhisperModel
+│       │   └── whisper.py       # WhisperModel wrapper
 │       └── utils/
-│           ├── audio.py         # Utilitaires audio (durée, découpage ffmpeg)
+│           ├── audio.py         # Audio utilities (duration, ffmpeg slicing)
 │           └── monitoring.py    # Monitoring
 ├── Docker/
-│   ├── dockerfile               # Image Docker (CUDA 12.3.2)
-│   ├── compose.template.yaml    # Template Docker Compose
-│   └── requirements.txt         # Dépendances Python
+│   ├── dockerfile               # Docker image (CUDA 12.3.2)
+│   ├── compose.template.yaml    # Docker Compose template
+│   └── requirements.txt         # Python dependencies
 ├── docs/
-│   ├── API.md                   # Documentation de l'API
-│   ├── DEPLOYMENT.md            # Guide de déploiement
-│   └── ENV_CONFIG.md            # Configuration des variables d'environnement
+│   ├── API.md                   # API documentation
+│   ├── DEPLOYMENT.md            # Deployment guide
+│   └── ENV_CONFIG.md            # Environment variables configuration
 ├── scripts/
-│   ├── monitor-gpu.sh           # Monitoring GPU
-│   ├── monitor-gpu-peak.sh      # Monitoring pic GPU
-│   └── monitor-transcription.sh # Monitoring transcription
+│   ├── monitor-gpu.sh           # GPU monitoring
+│   ├── monitor-gpu-peak.sh      # GPU peak monitoring
+│   └── monitor-transcription.sh # Transcription monitoring
 └── tests/
-    ├── test_audio.py            # Tests utilitaires audio
-    ├── test_chunking.py         # Tests chunking
-    ├── test_memory.py           # Tests gestion mémoire
-    └── test_transcription.py    # Tests transcription
+    ├── test_audio.py            # Audio utility tests
+    ├── test_chunking.py         # Chunking tests
+    ├── test_memory.py           # Memory management tests
+    └── test_transcription.py    # Transcription tests
 ```
 
-## 🛠️ Prérequis
+## 🛠️ Prerequisites
 
 - Python 3.8+
-- GPU NVIDIA avec CUDA (recommandé) — fallback CPU possible
-- `ffmpeg` (pour le découpage audio)
-- Dépendances : `fastapi`, `uvicorn`, `faster-whisper`, `torch`, `pydantic`, `python-multipart`
+- NVIDIA GPU with CUDA (recommended) — CPU fallback possible
+- `ffmpeg` (for audio slicing)
+- Dependencies: `fastapi`, `uvicorn`, `faster-whisper`, `torch`, `pydantic`, `python-multipart`
 
 ## 📦 Installation
 
-### Installation locale
+### Local Installation
 
 ```bash
-# Cloner le projet
+# Clone the project
 git clone <repo-url>
 cd stt_medium
 
-# Créer un environnement virtuel
+# Create a virtual environment
 python3 -m venv venv
 source venv/bin/activate
 
-# Installer les dépendances
+# Install dependencies
 pip install -r Docker/requirements.txt
 
-# Lancer le serveur
+# Start the server
 python -m src.stt.main
 ```
 
-Le serveur est accessible sur `http://0.0.0.0:9200`.
+The server is accessible at `http://0.0.0.0:9200`.
 
-### Installation avec Docker
+### Installation with Docker
 
 ```bash
 cd Docker
 
-# Copier le template de compose
+# Copy the compose template
 cp compose.template.yaml compose.yaml
 
-# Adapter les variables d'environnement dans compose.yaml (voir docs/ENV_CONFIG.md)
+# Adjust environment variables in compose.yaml (see docs/ENV_CONFIG.md)
 
-# Construire et lancer
+# Build and start
 docker compose up --build -d
 ```
 
-Le serveur est accessible sur `http://localhost:9200`.
+The server is accessible at `http://localhost:9200`.
 
-## 🚀 Utilisation
+## 🚀 Usage
 
-### Exemple avec curl
+### Example with curl
 
 ```bash
 curl -X POST http://localhost:9200/audio/transcriptions \
@@ -110,7 +110,7 @@ curl -X POST http://localhost:9200/audio/transcriptions \
   -F "model_name=whisper-1"
 ```
 
-### Exemple avec Python (requests)
+### Example with Python (requests)
 
 ```python
 import requests
@@ -125,11 +125,11 @@ with open("sample.wav", "rb") as f:
 print(response.json())
 ```
 
-### Réponse
+### Response
 
 ```json
 {
-  "text": "Bonjour le monde.",
+  "text": "Hello world.",
   "language": "fr",
   "duration": 12.34,
   "processing_time": 3.21,
@@ -140,16 +140,16 @@ print(response.json())
 
 ## 📄 Documentation
 
-- [API](docs/API.md) — Documentation complète de l'endpoint `/audio/transcriptions`
-- [Déploiement](docs/DEPLOYMENT.md) — Guide de déploiement Docker et serveur
-- [Configuration](docs/ENV_CONFIG.md) — Variables d'environnement et recommandations
+- [API](docs/API.md) — Complete documentation for the `/audio/transcriptions` endpoint
+- [Deployment](docs/DEPLOYMENT.md) — Docker and server deployment guide
+- [Configuration](docs/ENV_CONFIG.md) — Environment variables and recommendations
 
 ## 📌 Notes
 
-- Les fichiers audio temporaires sont supprimés après traitement.
-- Les transcriptions sont sauvegardées dans `OUTPUT_DIR/STT_output/` avec le format `YYMMDD_HHMM_original_filename.txt`.
-- Pour les fichiers longs, le chunking adaptatif découpe l'audio en segments de `CHUNK_DURATION` secondes avec un chevauchement de `CHUNK_OVERLAP` secondes.
-- En cas d'OOM GPU, le service réessaie automatiquement puis bascule sur CPU avec `int8` si `FALLBACK_TO_CPU=true`.
+- Temporary audio files are deleted after processing.
+- Transcriptions are saved in `OUTPUT_DIR/STT_output/` with the format `YYMMDD_HHMM_original_filename.txt`.
+- For long files, adaptive chunking splits the audio into segments of `CHUNK_DURATION` seconds with `CHUNK_OVERLAP` seconds of overlap.
+- In case of GPU OOM, the service automatically retries then falls back to CPU with `int8` if `FALLBACK_TO_CPU=true`.
 
 ## 📄 License
 
@@ -157,4 +157,4 @@ MIT License
 
 ---
 
-*Construit avec ❤️ using `faster-whisper` et `FastAPI`.*
+*Built with ❤️ using `faster-whisper` and `FastAPI`.*

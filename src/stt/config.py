@@ -1,4 +1,4 @@
-"""Configuration centralisée du projet STT."""
+"""Centralized configuration for the STT project."""
 import os
 from dataclasses import dataclass
 from typing import Optional
@@ -6,7 +6,7 @@ from typing import Optional
 
 @dataclass
 class STTConfig:
-    """Configuration STT chargée depuis les variables d'environnement."""
+    """STT configuration loaded from environment variables."""
 
     model_size: str = os.getenv("MODEL_SIZE", "large-v3")
     device: str = os.getenv("DEVICE", "cuda")

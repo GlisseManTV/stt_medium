@@ -1,4 +1,4 @@
-"""Logique de transcription avec gestion OOM."""
+"""Transcription logic with OOM management."""
 
 from typing import List, Tuple, Optional, TYPE_CHECKING
 
@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 
 class TranscriptionService:
-    """Service de transcription avec retry logic et fallback."""
+    """Transcription service with retry logic and fallback."""
 
     def __init__(self, model: WhisperModel, chunk_size_manager: Optional["ChunkSizeManager"] = None):
         self.model = model
@@ -100,5 +100,5 @@ class TranscriptionService:
         raise last_error or RuntimeError("Transcription failed after all retries")
 
     def transcribe(self, audio_path: str) -> Tuple[List, object]:
-        """Transcrit un fichier audio avec gestion OOM."""
+        """Transcribes an audio file with OOM management."""
         return self.transcribe_with_retry(audio_path)
