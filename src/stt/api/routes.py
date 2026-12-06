@@ -6,8 +6,9 @@ from datetime import datetime
 from time import perf_counter
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyHeader
 from faster_whisper import WhisperModel
 
 from ..config import config
@@ -15,9 +16,21 @@ from ..core.chunking import AudioChunker
 from ..core.memory import GPUMemoryMonitor, clear_gpu_memory
 from ..core.transcription import TranscriptionService
 from ..utils.audio import get_audio_duration
-from .schemas import TranscriptionResponse
+from .schemas import TranscriptionResponse, Segment
 
 router = APIRouter()
+
+api_key_header = APIKeyHeader(name="X-API-Key")
+
+
+async def verify_api_key(api_key: str = Depends(api_key_header)):
+    """Vérifie que la clé API fournie correspond à celle configurée."""
+    if api_key != config.api_key:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid API key",
+        )
+    return api_key
 
 # Lazy-loaded model singleton (loaded on first request or via main.py)
 _model: Optional[WhisperModel] = None
@@ -67,6 +80,7 @@ def get_transcription_service() -> TranscriptionService:
     "/audio/transcriptions",
     response_model=TranscriptionResponse,
     summary="Transcrire un fichier audio",
+    dependencies=[Depends(verify_api_key)],
 )
 async def transcribe(
     file: UploadFile = File(...),
@@ -159,6 +173,12 @@ async def transcribe(
         if os.path.exists(filename):
             os.remove(filename)
 
+    # Build segments list with timestamps
+    segments_list = [
+        Segment(start=segment.start, end=segment.end, text=segment.text)
+        for segment in segments
+    ]
+
     return JSONResponse(
         content={
             "text": text,
@@ -167,5 +187,6 @@ async def transcribe(
             "processing_time": processing_time,
             "gpu_peak_memory_mb": round(peak_memory_mb, 2),
             "gpu_peak_timestamp": peak_timestamp,
+            "segments": [segment.model_dump() for segment in segments_list],
         }
     )

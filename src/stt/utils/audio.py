@@ -22,7 +22,13 @@ def get_audio_duration(filepath: str) -> float:
 
 
 def split_audio_chunk(input_path: str, start_sec: float, duration_sec: float, output_path: str):
-    """Split audio file into a chunk using ffmpeg via subprocess."""
+    """Split audio file into a chunk using ffmpeg via subprocess.
+    
+    Optimisations:
+    - -threads 0: Utilise tous les cœurs CPU disponibles
+    - -preset ultrafast: Optimise pour la vitesse (décodage/encodage plus rapide)
+    - Format WAV: Optimal pour Whisper (non compressé, pas de perte, décodage rapide)
+    """
     cmd = [
         "ffmpeg", "-y",
         "-i", input_path,
@@ -30,6 +36,8 @@ def split_audio_chunk(input_path: str, start_sec: float, duration_sec: float, ou
         "-t", str(duration_sec),
         "-ar", "16000",
         "-ac", "1",
+        "-threads", "0",
+        "-preset", "ultrafast",
         output_path
     ]
     result = subprocess.run(cmd, capture_output=True, text=True)

@@ -123,6 +123,11 @@ class TestSplitAudioChunk:
         assert "-t" in call_args
         assert "30.0" in call_args
         assert "output.wav" in call_args
+        # Vérifier les optimisations
+        assert "-threads" in call_args
+        assert "0" in call_args
+        assert "-preset" in call_args
+        assert "ultrafast" in call_args
 
     @patch("src.stt.utils.audio.subprocess.run")
     def test_split_audio_chunk_ffmpeg_fails(self, mock_subprocess_run):

@@ -18,6 +18,7 @@ class STTConfig:
     chunk_overlap: int = int(os.getenv("CHUNK_OVERLAP", 2))
     fallback_to_cpu: bool = os.getenv("FALLBACK_TO_CPU", "true").lower() == "true"
     max_retries: int = int(os.getenv("MAX_RETRIES", 3))
+    api_key: str = os.getenv("API_KEY", "")
 
 
 config = STTConfig()

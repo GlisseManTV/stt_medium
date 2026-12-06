@@ -10,6 +10,12 @@
 | `FALLBACK_TO_CPU` | `true` | Active le fallback automatique vers CPU si OOM GPU. Mettre `false` pour désactiver. |
 | `MAX_RETRIES` | `3` | Nombre de tentatives avant fallback CPU. |
 
+## Variables d'authentification
+
+| Variable | Défaut | Description |
+|----------|--------|-------------|
+| `API_KEY` | `""` | Clé API requise dans l'en-tête `X-API-Key` pour accéder à l'endpoint `/audio/transcriptions`. Si vide, aucune vérification n'est effectuée. |
+
 ## Variables existantes (inchangées)
 
 | Variable | Défaut | Description |

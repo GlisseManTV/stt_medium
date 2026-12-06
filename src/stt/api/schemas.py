@@ -1,8 +1,16 @@
 """Modèles Pydantic pour l'API STT."""
 
-from typing import Optional
+from typing import List, Optional
 
 from pydantic import BaseModel, Field
+
+
+class Segment(BaseModel):
+    """Segment de transcription avec timestamps."""
+
+    start: float = Field(..., description="Début du segment en secondes")
+    end: float = Field(..., description="Fin du segment en secondes")
+    text: str = Field(..., description="Texte du segment")
 
 
 class TranscriptionResponse(BaseModel):
@@ -16,6 +24,9 @@ class TranscriptionResponse(BaseModel):
     gpu_peak_timestamp: Optional[str] = Field(
         None, description="Horodatage du pic mémoire GPU (HH:MM:SS.mmm)"
     )
+    segments: List[Segment] = Field(
+        default_factory=list, description="Segments de transcription avec timestamps"
+    )
 
     class Config:
         json_schema_extra = {
@@ -26,6 +37,10 @@ class TranscriptionResponse(BaseModel):
                 "processing_time": 3.21,
                 "gpu_peak_memory_mb": 1024.56,
                 "gpu_peak_timestamp": "14:32:01.234",
+                "segments": [
+                    {"start": 0.0, "end": 2.5, "text": "Bonjour"},
+                    {"start": 2.5, "end": 5.0, "text": "le monde."},
+                ],
             }
         }
 
