@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from .api.routes import get_model, router
+from .middleware import DebugMiddleware
 
 
 @asynccontextmanager
@@ -23,6 +24,7 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
 
 app.include_router(router)
 

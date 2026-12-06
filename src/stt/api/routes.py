@@ -6,9 +6,8 @@ from datetime import datetime
 from time import perf_counter
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import JSONResponse
-from fastapi.security import APIKeyHeader
 from faster_whisper import WhisperModel
 
 from ..config import config
@@ -20,17 +19,39 @@ from .schemas import TranscriptionResponse, Segment
 
 router = APIRouter()
 
-api_key_header = APIKeyHeader(name="X-API-Key")
-
-
-async def verify_api_key(api_key: str = Depends(api_key_header)):
-    """Vérifie que la clé API fournie correspond à celle configurée."""
-    if api_key != config.api_key:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid API key",
-        )
-    return api_key
+async def verify_api_key(request: Request):
+    """Vérifie l'API key depuis X-API-Key ou Authorization Bearer."""
+    # Essayer d'abord X-API-Key
+    api_key = request.headers.get("x-api-key")
+    if api_key:
+        if api_key == config.api_key:
+            return api_key
+        else:
+            print(f"[ERROR] API key mismatch!")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid API key"
+            )
+    
+    # Essayer ensuite Authorization: Bearer
+    auth_header = request.headers.get("authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        bearer_token = auth_header[7:]  # Enlever "Bearer "
+        if bearer_token == config.api_key:
+            return bearer_token
+        else:
+            print(f"[ERROR] Bearer token mismatch!")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid API key"
+            )
+    
+    # Aucun header d'authentification trouvé
+    print(f"[ERROR] Missing API key (X-API-Key or Authorization: Bearer)")
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Missing API key (X-API-Key or Authorization: Bearer)",
+    )
 
 # Lazy-loaded model singleton (loaded on first request or via main.py)
 _model: Optional[WhisperModel] = None
@@ -190,3 +211,4 @@ async def transcribe(
             "segments": [segment.model_dump() for segment in segments_list],
         }
     )
+

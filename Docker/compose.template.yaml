@@ -38,7 +38,7 @@ services:
       - COMPUTE_TYPE_FALLBACK=int8       # Type de calcul en fallback CPU
       - FALLBACK_TO_CPU=true             # Active le fallback automatique vers CPU si OOM
       - MAX_RETRIES=3                    # Nombre de tentatives avant fallback CPU
-      - API_KEY=                         # Clé API requise dans l'en-tête X-API-Key (laisser vide pour désactiver)
+      - API_KEY=${API_KEY:-your-default-api-key-here}
       
       # === Volumes (à adapter selon votre système) ===
       # - /chemin/vers/vos/outputs:/output

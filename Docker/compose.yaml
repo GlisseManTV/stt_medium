@@ -18,6 +18,8 @@ services:
     ports:
       - 9200:9200
     restart: always
+    env_file:
+      - .env
     environment:
       - MODEL_SIZE=large-v3
       - DEVICE=cuda
@@ -30,6 +32,7 @@ services:
       - COMPUTE_TYPE_FALLBACK=int8  # Fallback CPU en int8 (réduit mémoire de ~50%)
       - FALLBACK_TO_CPU=false       # Active le fallback automatique vers CPU
       - MAX_RETRIES=3               # Nombre de tentatives avant fallback CPU
+      - API_KEY=${API_KEY:-your-default-api-key-here}
     volumes:
       - /mnt/Nvme_Apps/Faster_Whisper/Output:/output
       - ~/.cache/whisper:/root/.cache/whisper

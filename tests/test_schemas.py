@@ -132,28 +132,99 @@ class TestTranscriptionResponse:
 class TestVerifyApiKey:
     """Tests pour la dépendance verify_api_key."""
 
-    def test_verify_api_key_valid(self):
-        """Test avec une clé API valide."""
+    def test_verify_api_key_valid_x_api_key(self):
+        """Test avec une clé API valide via X-API-Key."""
         pytest.importorskip("fastapi")
         import asyncio
+        from unittest.mock import Mock
         from src.stt.api.routes import verify_api_key
         from src.stt.config import config
 
         config.api_key = "secret-key"
-        result = asyncio.run(verify_api_key("secret-key"))
+        
+        # Mock request avec header X-API-Key
+        request = Mock()
+        request.headers = {}
+        
+        result = asyncio.run(verify_api_key(request, "secret-key"))
         assert result == "secret-key"
 
-    def test_verify_api_key_invalid(self):
-        """Test avec une clé API invalide."""
+    def test_verify_api_key_valid_bearer_token(self):
+        """Test avec une clé API valide via Authorization Bearer."""
         pytest.importorskip("fastapi")
         import asyncio
+        from unittest.mock import Mock
+        from src.stt.api.routes import verify_api_key
+        from src.stt.config import config
+
+        config.api_key = "secret-key"
+        
+        # Mock request avec header Authorization: Bearer
+        request = Mock()
+        request.headers = {"authorization": "Bearer secret-key"}
+        
+        result = asyncio.run(verify_api_key(request, None))
+        assert result == "secret-key"
+
+    def test_verify_api_key_invalid_x_api_key(self):
+        """Test avec une clé API invalide via X-API-Key."""
+        pytest.importorskip("fastapi")
+        import asyncio
+        from unittest.mock import Mock
         from fastapi import HTTPException
         from src.stt.api.routes import verify_api_key
         from src.stt.config import config
 
         config.api_key = "secret-key"
+        
+        # Mock request avec header X-API-Key invalide
+        request = Mock()
+        request.headers = {}
+        
         with pytest.raises(HTTPException) as exc_info:
-            asyncio.run(verify_api_key("wrong-key"))
+            asyncio.run(verify_api_key(request, "wrong-key"))
 
         assert exc_info.value.status_code == 401
         assert exc_info.value.detail == "Invalid API key"
+
+    def test_verify_api_key_invalid_bearer_token(self):
+        """Test avec une clé API invalide via Authorization Bearer."""
+        pytest.importorskip("fastapi")
+        import asyncio
+        from unittest.mock import Mock
+        from fastapi import HTTPException
+        from src.stt.api.routes import verify_api_key
+        from src.stt.config import config
+
+        config.api_key = "secret-key"
+        
+        # Mock request avec header Authorization: Bearer invalide
+        request = Mock()
+        request.headers = {"authorization": "Bearer wrong-key"}
+        
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(verify_api_key(request, None))
+
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "Invalid API key"
+
+    def test_verify_api_key_missing(self):
+        """Test sans aucun header d'authentification."""
+        pytest.importorskip("fastapi")
+        import asyncio
+        from unittest.mock import Mock
+        from fastapi import HTTPException
+        from src.stt.api.routes import verify_api_key
+        from src.stt.config import config
+
+        config.api_key = "secret-key"
+        
+        # Mock request sans headers d'authentification
+        request = Mock()
+        request.headers = {}
+        
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(verify_api_key(request, None))
+
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "Missing API key (X-API-Key or Authorization: Bearer)"

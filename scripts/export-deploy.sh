@@ -141,16 +141,26 @@ else
     log_warning "README.md n'existe pas (optionnel)"
 fi
 
+# 6. Copier .env (optionnel, contient les secrets)
+if [ -f "${PROJECT_ROOT}/.env" ]; then
+    log_info "Copie de .env..."
+    cp "${PROJECT_ROOT}/.env" "${DEPLOY_PATH}/.env"
+    FILES_COPIED=$((FILES_COPIED + 1))
+    log_success ".env copié"
+else
+    log_warning ".env n'existe pas (optionnel)"
+fi
+
 # Créer deploy.sh
 log_info "Création de deploy.sh..."
 cat > "${DEPLOY_PATH}/deploy.sh" << 'EOF'
 #!/bin/bash
 # Script de déploiement rapide
-# Le compose.yaml se trouve à la racine du dossier de déploiement
-
 cd "$(dirname "$0")"
-docker compose up --build -d
+docker compose build --no-cache
+docker compose up -d
 echo "✅ Déploiement terminé !"
+echo "📊 Logs: docker compose logs -f"
 EOF
 
 chmod +x "${DEPLOY_PATH}/deploy.sh"
