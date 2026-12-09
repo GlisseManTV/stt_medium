@@ -3,4 +3,34 @@ fastapi
 uvicorn
 pydantic
 python-multipart
-torch>=2.0.0
+# NOTE: torch + torchaudio are NOT installed from this file.
+# They are pinned and installed separately in Docker/dockerfile from the
+# PyTorch CUDA (cu121) index, because coqui-tts requires torch>=2.2 and
+# torchaudio>=2.2.0 (declared only as cpu/cuda extras, never as hard deps).
+# See docs/DEPLOYMENT.md for the pinned versions and rationale.
+coqui-tts
+# transformers==5.17.0: PINNED on purpose — last release compatible with
+# torch 2.5.1+cu121 (verified empirically in a Python 3.10 venv, not guessed).
+# Why not the newer releases:
+#   - 5.18.0 introduced `get_device_type()` in transformers/utils/import_utils.py,
+#     which calls `torch.accelerator.current_accelerator()` UNCONDITIONALLY.
+#     `torch.accelerator` only exists in torch >= 2.6. In 5.18+,
+#     `import transformers.masking_utils` evaluates
+#     `is_torch_flex_attn_available()` -> `get_device_type()` ->
+#     AttributeError: module 'torch' has no attribute 'accelerator'
+#     (reproduced with transformers 5.19.0 + torch 2.5.1).
+#   - 5.17.0 does NOT have that call: `is_torch_flex_attn_available()` is just
+#     `is_torch_available() and torch_version >= 2.5.0` (verified in the wheel),
+#     and its masking_utils `TransformGetItemToIndex` import is guarded by
+#     `is_torch_greater_or_equal("2.6")`. All XTTS imports verified to work:
+#     `from transformers import GenerationMixin, GPT2PreTrainedModel`,
+#     `from transformers.modeling_outputs import CausalLMOutputWithCrossAttentions`,
+#     `from TTS.api import TTS`, `from TTS.tts.models.xtts import Xtts`.
+#   - coqui-tts 0.28.0 declares transformers>=4.57 with NO upper bound; 5.17.0
+#     satisfies it, and the fork's code paths work (only a comment mentions 5.18).
+# faster-whisper does NOT import transformers (verified) — STT unaffected.
+# Do NOT bump without re-checking torch compatibility (see docs/DEPLOYMENT.md).
+transformers==5.17.0
+# Dev / tests
+pytest
+pytest-asyncio

@@ -1,14 +1,97 @@
 """FastAPI application entry point."""
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 
-from .api.routes import get_model, router
+from .api.routes import get_model, reset_model, openai_error, router
+from .config import config
 
 VERSION_FILE = Path(__file__).resolve().parent.parent.parent / "VERSION"
+
+# Logger configuration — explicit INFO level so action logs are visible in
+# `docker logs` (uvicorn's default root level can hide them otherwise).
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger(__name__)
+
+
+def _vram_free_gb() -> float:
+    """Free GPU VRAM in GB (device-wide, via CUDA runtime). Returns 0 if unavailable."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            free, _total = torch.cuda.mem_get_info(0)
+            return round(free / (1024 ** 3), 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+class STTEngineWrapper:
+    """Wrapper for the Whisper model to comply with the ModelManager interface.
+
+    The actual Whisper model is held in the module-level singleton of
+    :mod:`src.stt.api.routes` (``get_model``). ``unload()`` must therefore reset
+    that singleton (and the cached transcription service) so the VRAM is really
+    freed; otherwise the singleton keeps the model alive and the dynamic swap
+    leaks GPU memory (OOM).
+    """
+
+    def __init__(self):
+        self._model = None
+
+    async def load(self):
+        """Load the Whisper model (via the routes singleton)."""
+        if self._model is None:
+            logger.info(
+                "[STT] Chargement Whisper (model_size=%s, compute_type=%s, device=%s)...",
+                config.model_size,
+                config.compute_type,
+                config.device,
+            )
+            logger.info(
+                "[STT] VRAM GPU: libre=%.2f Go avant chargement", _vram_free_gb()
+            )
+            self._model = get_model()
+            logger.info(
+                "[STT] Whisper chargé — VRAM GPU: libre=%.2f Go", _vram_free_gb()
+            )
+
+    async def unload(self):
+        """Unload the Whisper model and actually free the GPU memory.
+
+        Resets the routes module-level singleton (``_model`` / ``_service``) so
+        no reference to the WhisperModel survives anywhere, then clears the CUDA
+        cache to release VRAM.
+        """
+        import torch
+
+        # Drop the shared singleton defined in the API routes so the Whisper
+        # model is no longer referenced (fixes the "fake unload" that left the
+        # model in memory).
+        reset_model()
+        self._model = None
+
+        # Force the actual VRAM release.
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+
+        logger.info(
+            "[STT] Whisper déchargé — VRAM GPU: libre=%.2f Go", _vram_free_gb()
+        )
+
+    @property
+    def model(self):
+        return self._model
 
 
 def get_version() -> str:
@@ -21,21 +104,82 @@ def get_version() -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Load the Whisper model at startup (optional warm-up)."""
-    print(f"[INFO] STT Whisper API v{get_version()}")
+    """Load the models at startup and initialize the ModelManager."""
+    from src.core.model_manager import ModelManager, ModelType
+    from src.tts.engine import TTSEngine
+
+    default_model = (
+        ModelType.STT if config.default_model.strip().lower() == "stt" else ModelType.TTS
+    )
+
+    logger.info(
+        "[ACTION] Démarrage container — modèle par défaut: %s (timeout swap: %s min)",
+        default_model.value,
+        config.swap_timeout_minutes,
+    )
+    logger.info(
+        "[CONFIG] STT: model_size=%s, device=%s, compute_type=%s | TTS: %s",
+        config.model_size,
+        config.device,
+        config.compute_type,
+        config.tts_model,
+    )
+    logger.info(
+        "[ACTION] Engines enregistrés: STT=%s, TTS=%s",
+        ModelType.STT.value,
+        ModelType.TTS.value,
+    )
+
+    # Initialize ModelManager
+    model_manager = ModelManager(
+        default_model=default_model,
+        swap_timeout_minutes=config.swap_timeout_minutes,
+    )
+
+    # Register engines — registration only, NO loading here. Only the default
+    # model is loaded below (see pre-load). TTS is loaded on demand via swap.
+    tts_engine = TTSEngine(model_name=config.tts_model)
+
+    model_manager.register_engine(ModelType.STT, STTEngineWrapper())
+    model_manager.register_engine(ModelType.TTS, tts_engine)
+
+    # Store in app state
+    app.state.model_manager = model_manager
+
+    # Pre-load ONLY the default model (single-model VRAM constraint)
     try:
-        get_model()
-        print("[INFO] Whisper model pre-loaded at startup")
+        await model_manager.get_model(default_model)
+        logger.info(
+            "[ACTION] Modèle par défaut (%s) pré-chargé au démarrage", default_model.value
+        )
     except Exception as e:
-        print(f"[WARNING] Model pre-load failed: {e}")
+        logger.error("[ACTION] Échec du pré-chargement du modèle %s: %s", default_model.value, e)
+
     yield
+
+    # Cleanup on shutdown
+    logger.info("[ACTION] Arrêt container — déchargement des modèles...")
+    await model_manager.unload_current_model()
 
 
 app = FastAPI(
-    title="STT Whisper API",
-    version="1.0.0",
+    title="STT/TTS API",
+    version="1.1.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def openai_validation_exception_handler(request: Request, exc: RequestValidationError):
+    """Rend les erreurs de validation Pydantic au format OpenAI pour /v1/*."""
+    from fastapi.responses import JSONResponse
+
+    if request.url.path.startswith("/v1/"):
+        first_error = exc.errors()[0] if exc.errors() else {}
+        message = first_error.get("msg", "Validation error")
+        return openai_error(message, error_type="invalid_request_error", code=400)
+    # Comportement par défaut FastAPI pour les endpoints non-OpenAI
+    return JSONResponse(status_code=422, content={"detail": exc.errors()})
 
 
 app.include_router(router)

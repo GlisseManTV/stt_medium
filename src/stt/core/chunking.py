@@ -196,7 +196,8 @@ class AudioChunker:
     def _transcribe_single_chunk(
         self,
         service: TranscriptionService,
-        chunk: Chunk
+        chunk: Chunk,
+        options: Optional[dict] = None,
     ) -> Tuple[List, object, Optional[str]]:
         """
         Transcribes a single chunk.
@@ -204,12 +205,15 @@ class AudioChunker:
         Args:
             service: Transcription service
             chunk: The chunk to transcribe
+            options: Optional Whisper options (task, language, prompt, temperature)
 
         Returns:
             Tuple (segments, info, error_message)
         """
         try:
-            segments, chunk_info = service.transcribe_with_retry(chunk.path)
+            segments, chunk_info = service.transcribe_with_retry(
+                chunk.path, **(options or {})
+            )
             
             # Adjust segment timestamps to account for chunk offset
             for segment in segments:
@@ -237,7 +241,8 @@ class AudioChunker:
         self,
         service: TranscriptionService,
         chunks: List[Chunk],
-        max_workers: int = 2
+        max_workers: int = 2,
+        options: Optional[dict] = None,
     ) -> Tuple[List, str]:
         """
         Transcribes multiple chunks in parallel.
@@ -246,6 +251,7 @@ class AudioChunker:
             service: Transcription service
             chunks: List of chunks to process
             max_workers: Maximum number of parallel workers
+            options: Optional Whisper options (task, language, prompt, temperature)
 
         Returns:
             Tuple (all_segments, detected_language)
@@ -259,7 +265,9 @@ class AudioChunker:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             # Submit all chunks for processing
             future_to_chunk = {
-                executor.submit(self._transcribe_single_chunk, service, chunk): chunk
+                executor.submit(
+                    self._transcribe_single_chunk, service, chunk, options
+                ): chunk
                 for chunk in chunks
             }
 
@@ -294,6 +302,7 @@ class AudioChunker:
         service: TranscriptionService,
         audio_path: str,
         total_duration: float,
+        options: Optional[dict] = None,
     ) -> Tuple[List, object]:
         """
         Transcribe long audio in chunks with batch processing support.
@@ -302,6 +311,7 @@ class AudioChunker:
             service: TranscriptionService instance
             audio_path: Path to audio file
             total_duration: Total audio duration in seconds
+            options: Optional Whisper options (task, language, prompt, temperature)
 
         Returns: (all_segments, info)
         """
@@ -340,7 +350,7 @@ class AudioChunker:
                 
                 # Transcribe batch in parallel
                 batch_segments, batch_language = self.transcribe_chunks_parallel(
-                    service, batch_chunks, max_workers=current_batch_size
+                    service, batch_chunks, max_workers=current_batch_size, options=options
                 )
                 
                 # Update language if detected

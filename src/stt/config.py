@@ -20,6 +20,19 @@ class STTConfig:
     max_retries: int = int(os.getenv("MAX_RETRIES", 3))
     api_key: str = os.getenv("API_KEY", "")
     upload_timeout_seconds: int = int(os.getenv("UPLOAD_TIMEOUT_SECONDS", 3600))
+    
+    # Model manager settings
+    default_model: str = os.getenv("DEFAULT_MODEL", "stt")
+    swap_timeout_minutes: int = int(os.getenv("SWAP_TIMEOUT_MINUTES", 30))
+    
+    # TTS settings
+    tts_model: str = os.getenv("TTS_MODEL", "tts_models/multilingual/multi-dataset/xtts_v2")
+    tts_speaker_dir: str = os.getenv("TTS_SPEAKER_DIR", "/app/speakers")
+    tts_output_dir: str = os.getenv("TTS_OUTPUT_DIR", "/output/TTS_output")
+
+    # Model storage (persisted via Docker volume)
+    whisper_model_dir: str = os.getenv("WHISPER_MODEL_DIR", "/app/models/whisper")
+    tts_model_dir: str = os.getenv("TTS_MODEL_DIR", "/app/models/tts")
 
 
 config = STTConfig()

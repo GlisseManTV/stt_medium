@@ -24,12 +24,32 @@ class TranscriptionService:
         audio_path: str,
         chunk_start: float = 0.0,
         chunk_duration: Optional[float] = None,
+        task: str = "transcribe",
+        language: Optional[str] = None,
+        prompt: Optional[str] = None,
+        temperature: float = 0.0,
     ) -> Tuple[List, object]:
         """
         Transcribe audio with OOM retry logic and CPU fallback.
 
+        Args:
+            audio_path: Path to the audio file
+            chunk_start: Chunk start offset (unused, kept for compatibility)
+            chunk_duration: Chunk duration (unused, kept for compatibility)
+            task: "transcribe" or "translate" (Whisper task)
+            language: Optional language code; None = auto-detect
+            prompt: Optional prompt to bias the transcription
+            temperature: Sampling temperature
+
         Returns: (segments_list, info)
         """
+        def _transcribe_options():
+            options = {"task": task, "language": language}
+            if prompt is not None:
+                options["prompt"] = prompt
+            if temperature:
+                options["temperature"] = temperature
+            return options
         last_error = None
         batch_size = config.batch_size
 
@@ -42,7 +62,7 @@ class TranscriptionService:
                         beam_size=5,
                         log_progress=True,
                         multilingual=True,
-                        language=None,
+                        **_transcribe_options(),
                     )
                     # Consume generator into list (fixes the double-consumption bug)
                     segments = list(segments_gen)
@@ -65,7 +85,7 @@ class TranscriptionService:
                         beam_size=5,
                         log_progress=True,
                         multilingual=True,
-                        language=None,
+                        **_transcribe_options(),
                     )
                     segments = list(segments_gen)
 
@@ -99,6 +119,27 @@ class TranscriptionService:
 
         raise last_error or RuntimeError("Transcription failed after all retries")
 
-    def transcribe(self, audio_path: str) -> Tuple[List, object]:
-        """Transcribes an audio file with OOM management."""
-        return self.transcribe_with_retry(audio_path)
+    def transcribe(
+        self,
+        audio_path: str,
+        task: str = "transcribe",
+        language: Optional[str] = None,
+        prompt: Optional[str] = None,
+        temperature: float = 0.0,
+    ) -> Tuple[List, object]:
+        """Transcribes an audio file with OOM management.
+
+        Args:
+            audio_path: Path to the audio file
+            task: "transcribe" or "translate"
+            language: Optional language code; None = auto-detect
+            prompt: Optional prompt to bias the transcription
+            temperature: Sampling temperature
+        """
+        return self.transcribe_with_retry(
+            audio_path,
+            task=task,
+            language=language,
+            prompt=prompt,
+            temperature=temperature,
+        )

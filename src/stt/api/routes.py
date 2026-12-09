@@ -2,8 +2,11 @@
 
 import asyncio
 import hmac
+import logging
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import uuid
 from datetime import datetime
@@ -11,8 +14,10 @@ from pathlib import Path
 from time import perf_counter
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from fastapi.exceptions import ResponseValidationError
 from faster_whisper import WhisperModel
 
 from ..config import config
@@ -20,14 +25,99 @@ from ..core.chunking import AudioChunker
 from ..core.memory import GPUMemoryMonitor, clear_gpu_memory
 from ..core.transcription import TranscriptionService
 from ..utils.audio import get_audio_duration
-from .schemas import TranscriptionResponse, Segment
+from .schemas import (
+    TranscriptionResponse,
+    Segment,
+    OpenAISpeechRequest,
+    TTSSynthesizeRequest,
+    TTSSynthesizeResponse,
+    ModelStatus,
+    SystemStatus,
+    ModelInfo,
+)
 
 router = APIRouter()
+
+VERSION_FILE = Path(__file__).resolve().parent.parent.parent.parent / "VERSION"
+
+
+def get_version() -> str:
+    """Reads the version from the VERSION file at the root."""
+    try:
+        return VERSION_FILE.read_text().strip()
+    except Exception:
+        return "unknown"
+
+
+def openai_error(message: str, error_type: str = "invalid_request_error", code: int = 400) -> JSONResponse:
+    """Construit une réponse d'erreur au format OpenAI.
+
+    Format : ``{"error": {"message": ..., "type": ..., "code": ...}}`` —
+    utilisée par les endpoints ``/v1/*`` pour les erreurs client, à la place du
+    corps par défaut FastAPI ``{"detail": ...}``.
+    """
+    return JSONResponse(
+        status_code=code,
+        content={"error": {"message": message, "type": error_type, "code": code}},
+    )
+
 
 # Number of bytes read for magic bytes validation (negligible cost)
 _MAGIC_BYTES_SAMPLE_SIZE = 64
 # Chunk size for upload streaming (bounded RAM)
 _UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 Mo
+
+# Formats de réponse acceptés par les endpoints STT (OpenAI response_format)
+_STT_RESPONSE_FORMATS = ("json", "text", "verbose_json", "srt", "vtt")
+
+# Nombre maximum de segments SRT/VTT (sécurité mémoire)
+_MAX_SRT_VTT_SEGMENTS = 2000
+
+
+def _seconds_to_srt_timestamp(seconds: float) -> str:
+    """Convertit des secondes en timestamp SRT ``HH:MM:SS,mmm``."""
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    secs = int(seconds % 60)
+    millis = int(round((seconds - int(seconds)) * 1000))
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def _seconds_to_vtt_timestamp(seconds: float) -> str:
+    """Convertit des secondes en timestamp WebVTT ``HH:MM:SS.mmm``."""
+    return _seconds_to_srt_timestamp(seconds).replace(",", ".")
+
+
+def _build_srt(segments_list, text: str) -> str:
+    """Construit une chaîne SRT à partir des segments de transcription."""
+    lines = []
+    for index, segment in enumerate(segments_list, start=1):
+        lines.append(str(index))
+        lines.append(
+            f"{_seconds_to_srt_timestamp(segment.start)} --> "
+            f"{_seconds_to_srt_timestamp(segment.end)}"
+        )
+        lines.append(segment.text.strip())
+        lines.append("")
+        if index >= _MAX_SRT_VTT_SEGMENTS:
+            break
+    return "\n".join(lines)
+
+
+def _build_vtt(segments_list, text: str) -> str:
+    """Construit une chaîne WebVTT à partir des segments de transcription."""
+    lines = ["WEBVTT", ""]
+    for index, segment in enumerate(segments_list, start=1):
+        lines.append(str(index))
+        lines.append(
+            f"{_seconds_to_vtt_timestamp(segment.start)} --> "
+            f"{_seconds_to_vtt_timestamp(segment.end)}"
+        )
+        lines.append(segment.text.strip())
+        lines.append("")
+        if index >= _MAX_SRT_VTT_SEGMENTS:
+            break
+    return "\n".join(lines)
 
 
 def _is_supported_audio_format(path: str) -> bool:
@@ -113,32 +203,54 @@ async def verify_api_key(request: Request):
 _model: Optional[WhisperModel] = None
 _service: Optional[TranscriptionService] = None
 
+# Logger for the STT load actions (root level configured to INFO in src.stt.main)
+_logger = logging.getLogger(__name__)
+
 
 def get_model() -> WhisperModel:
     """Return the cached Whisper model, loading it on first use."""
     global _model
     if _model is None:
+        start = perf_counter()
         try:
             _model = WhisperModel(
                 config.model_size,
                 device=config.device,
                 compute_type=config.compute_type,
+                download_root=config.whisper_model_dir,
             )
-            print(
-                f"[INFO] Model {config.model_size} loaded on "
-                f"{config.device} with {config.compute_type}"
+            elapsed = perf_counter() - start
+            _logger.info(
+                "[STT] Whisper chargé: model_size=%s, compute_type=%s, device=%s (%.1fs)",
+                config.model_size,
+                config.compute_type,
+                config.device,
+                elapsed,
             )
         except Exception as e:
-            print(f"[ERROR] Failed to load model: {e}")
-            if config.device == "cuda":
-                print("[INFO] Attempting fallback to CPU with int8...")
+            _logger.error("[STT] Échec du chargement GPU: %s", e)
+            if config.device == "cuda" and config.fallback_to_cpu:
+                # Explicit (loud) fallback — previously this silently switched to
+                # CPU int8, making the model appear "loaded" with a degraded VRAM
+                # footprint (~1.2 Go instead of ~2 Go) while actually running on CPU.
+                _logger.warning(
+                    "[STT] FALLBACK CPU int8 demandé (FALLBACK_TO_CPU=true) — "
+                    "le modèle ne sera PAS en VRAM GPU"
+                )
                 try:
                     _model = WhisperModel(
-                        config.model_size, device="cpu", compute_type="int8"
+                        config.model_size,
+                        device="cpu",
+                        compute_type="int8",
+                        download_root=config.whisper_model_dir,
                     )
-                    print("[INFO] Fallback successful: Model loaded on CPU with int8")
+                    elapsed = perf_counter() - start
+                    _logger.warning(
+                        "[STT] Whisper chargé sur CPU int8 en %.1fs — VRAM GPU non utilisée",
+                        elapsed,
+                    )
                 except Exception as e2:
-                    print(f"[ERROR] Fallback failed: {e2}")
+                    _logger.error("[STT] Échec du fallback CPU: %s", e2)
                     raise
             else:
                 raise
@@ -153,21 +265,86 @@ def get_transcription_service() -> TranscriptionService:
     return _service
 
 
+def reset_model() -> None:
+    """Drop the module-level Whisper singleton so VRAM can actually be freed.
+
+    The Whisper model is cached in the module-level globals ``_model`` and
+    ``_service``. Without resetting them, a call to ``STTEngineWrapper.unload()``
+    would leave the model referenced here (and inside ``_service``) and the GPU
+    memory would never be released — breaking the single-model swap guarantee.
+    """
+    global _model, _service
+    _model = None
+    _service = None
+
+
 @router.post(
     "/audio/transcriptions",
     response_model=TranscriptionResponse,
-    summary="Transcribe an audio file",
+    summary="Transcribe an audio file (legacy alias)",
+    dependencies=[Depends(verify_api_key)],
+    include_in_schema=False,
+)
+@router.post(
+    "/v1/audio/transcriptions",
+    response_model=TranscriptionResponse,
+    summary="Transcribe an audio file (OpenAI-compatible)",
     dependencies=[Depends(verify_api_key)],
 )
 async def transcribe(
+    request: Request,
     file: UploadFile = File(...),
-    model_name: str = Form("whisper-1"),
+    model: str = Form("whisper-1"),
+    language: Optional[str] = Form(None),
+    prompt: Optional[str] = Form(None),
+    response_format: str = Form("json"),
+    temperature: float = Form(0.0),
+    # Rétro-compatibilité : ancien nom de champ utilisé par les clients existants
+    model_name: Optional[str] = Form(None),
 ):
     """
-    Transcribe an uploaded audio file.
+    Transcribe an uploaded audio file (OpenAI ``/v1/audio/transcriptions`` compatible).
+
+    Accepts the standard OpenAI multipart fields: ``file``, ``model``,
+    ``language``, ``prompt``, ``response_format`` (json, text, verbose_json,
+    srt, vtt) and ``temperature``. The legacy ``model_name`` field is still
+    accepted for backward compatibility.
 
     Uses chunked transcription for files longer than CHUNK_DURATION seconds.
+
+    The model is acquired through the ModelManager (stored in ``app.state``) so
+    that if the TTS model is currently loaded on the GPU, it is unloaded (swap)
+    before Whisper is used — guaranteeing a single model in VRAM at a time
+    (anti-OOM). This mirrors the access pattern of the TTS endpoints.
     """
+    from src.core.model_manager import ModelManager, ModelType
+
+    # Rétro-compat : model_name remplace model si fourni
+    if model_name is not None and model == "whisper-1":
+        model = model_name
+
+    # Validation response_format (erreur OpenAI-style)
+    if response_format not in _STT_RESPONSE_FORMATS:
+        return openai_error(
+            f"Unsupported response_format: {response_format}. "
+            f"Supported: {list(_STT_RESPONSE_FORMATS)}",
+            code=400,
+        )
+
+    # Validation extension du fichier uploadé (erreur OpenAI-style)
+    if not _is_valid_stt_upload(file.filename):
+        return openai_error(
+            f"Unsupported file type: {file.filename}",
+            code=400,
+        )
+
+    model_manager: ModelManager = getattr(request.app.state, "model_manager", None)
+    if model_manager is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="ModelManager not initialized",
+        )
+
     # Save uploaded file to a temporary path (streaming, bounded RAM)
     fd, filename = tempfile.mkstemp(prefix=f"temp_{uuid.uuid4()}_", suffix=".wav")
     os.close(fd)
@@ -194,9 +371,16 @@ async def transcribe(
                 detail="Unsupported audio format",
             )
 
+        # Options OpenAI (language, prompt, temperature) passées à Whisper.
+        # language=None -> détection automatique (comportement historique).
+        stt_options = {
+            "language": language if language else None,
+            "prompt": prompt if prompt else None,
+            "temperature": temperature,
+        }
+
         # Initialize GPU memory monitor for this request
         gpu_monitor = GPUMemoryMonitor()
-        service = get_transcription_service()
         chunker = AudioChunker()
 
         try:
@@ -210,16 +394,27 @@ async def transcribe(
             duration = get_audio_duration(filename)
             print(f"[INFO] Audio duration: {duration:.2f} seconds")
 
-            # Determine if chunking is needed
-            if duration > config.chunk_duration:
-                print(
-                    f"[INFO] Audio exceeds {config.chunk_duration}s, "
-                    "using chunked transcription"
-                )
-                segments, info = chunker.transcribe_chunked(service, filename, duration)
-            else:
+            # Run the transcription through the ModelManager so the STT model is
+            # loaded (and the TTS model, if any, unloaded) before use. The
+            # dynamic VRAM chunking keeps running exactly as before, inside the
+            # callback passed to process_request.
+            async def _transcribe_with_model(engine):
+                service = get_transcription_service()
+
+                # Determine if chunking is needed
+                if duration > config.chunk_duration:
+                    print(
+                        f"[INFO] Audio exceeds {config.chunk_duration}s, "
+                        "using chunked transcription"
+                    )
+                    return chunker.transcribe_chunked(service, filename, duration, options=stt_options)
+
                 print("[INFO] Audio within limits, using direct transcription")
-                segments, info = service.transcribe(filename)
+                return service.transcribe(filename, **stt_options)
+
+            segments, info = await model_manager.process_request(
+                ModelType.STT, _transcribe_with_model
+            )
 
             # Build text from segments
             text = "".join([segment.text for segment in segments])
@@ -319,21 +514,225 @@ async def transcribe(
         for segment in segments
     ]
 
-    return JSONResponse(
-        content={
-            "text": text,
-            "language": info.language,
-            "duration": info.duration,
+    # Réponse selon response_format (OpenAI)
+    if response_format == "text":
+        return Response(content=text, media_type="text/plain")
+
+    if response_format == "srt":
+        return Response(
+            content=_build_srt(segments_list, text), media_type="text/plain"
+        )
+
+    if response_format == "vtt":
+        return Response(
+            content=_build_vtt(segments_list, text), media_type="text/plain"
+        )
+
+    # json / verbose_json : le JSON inclut toujours text/language/duration.
+    # verbose_json ajoute les segments et les métriques serveur.
+    content = {
+        "task": "transcribe",
+        "language": info.language,
+        "duration": info.duration,
+        "text": text,
+    }
+    if response_format == "verbose_json":
+        content.update({
             "processing_time": processing_time,
             "gpu_peak_memory_mb": round(peak_memory_mb, 2),
             "gpu_peak_timestamp": peak_timestamp,
             "segments": [segment.model_dump() for segment in segments_list],
-        }
-    )
+        })
+
+    return JSONResponse(content=content)
+
+
+@router.post(
+    "/v1/audio/translations",
+    summary="Translate an audio file to English (OpenAI-compatible)",
+    dependencies=[Depends(verify_api_key)],
+)
+async def translate(
+    request: Request,
+    file: UploadFile = File(...),
+    model: str = Form("whisper-1"),
+    prompt: Optional[str] = Form(None),
+    response_format: str = Form("json"),
+    temperature: float = Form(0.0),
+    # Rétro-compatibilité : ancien nom de champ utilisé par les clients existants
+    model_name: Optional[str] = Form(None),
+):
+    """
+    Translate an uploaded audio file to English (OpenAI ``/v1/audio/translations``).
+
+    Uses the Whisper ``task="translate"`` mode. Accepts the standard OpenAI
+    multipart fields (``file``, ``model``, ``prompt``, ``response_format``,
+    ``temperature``). Files longer than CHUNK_DURATION seconds are chunked and
+    each chunk translated independently.
+    """
+    from src.core.model_manager import ModelManager, ModelType
+
+    if model_name is not None and model == "whisper-1":
+        model = model_name
+
+    if response_format not in _STT_RESPONSE_FORMATS:
+        return openai_error(
+            f"Unsupported response_format: {response_format}. "
+            f"Supported: {list(_STT_RESPONSE_FORMATS)}",
+            code=400,
+        )
+
+    if not _is_valid_stt_upload(file.filename):
+        return openai_error(
+            f"Unsupported file type: {file.filename}",
+            code=400,
+        )
+
+    model_manager: ModelManager = getattr(request.app.state, "model_manager", None)
+    if model_manager is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="ModelManager not initialized",
+        )
+
+    # Save uploaded file to a temporary path (streaming, bounded RAM)
+    fd, filename = tempfile.mkstemp(prefix=f"temp_{uuid.uuid4()}_", suffix=".wav")
+    os.close(fd)
+
+    async def _process_request():
+        """Upload streaming + translation."""
+        total_size = 0
+        with open(filename, "wb") as f:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                f.write(chunk)
+                total_size += len(chunk)
+        print(f"[STT] Upload received: {total_size / (1024 * 1024):.2f} MB")
+
+        if not _is_supported_audio_format(filename):
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Unsupported audio format",
+            )
+
+        gpu_monitor = GPUMemoryMonitor()
+        chunker = AudioChunker()
+
+        try:
+            start_time = perf_counter()
+            gpu_monitor.start()
+
+            duration = get_audio_duration(filename)
+            print(f"[STT] Audio duration: {duration:.2f} seconds")
+
+            async def _translate_with_model(engine):
+                service = get_transcription_service()
+
+                # Determine if chunking is needed
+                if duration > config.chunk_duration:
+                    print(
+                        f"[STT] Audio exceeds {config.chunk_duration}s, "
+                        "using chunked translation"
+                    )
+                    return chunker.transcribe_chunked(
+                        service,
+                        filename,
+                        duration,
+                        options={
+                            "task": "translate",
+                            "temperature": temperature,
+                            "prompt": prompt or None,
+                        },
+                    )
+
+                print("[STT] Audio within limits, using direct translation")
+                return service.transcribe(filename, task="translate", temperature=temperature, prompt=prompt or None)
+
+            segments, info = await model_manager.process_request(
+                ModelType.STT, _translate_with_model
+            )
+
+            text = "".join([segment.text for segment in segments])
+            processing_time = perf_counter() - start_time
+
+            peak_memory_mb, peak_timestamp = gpu_monitor.stop()
+            print(
+                f"[STT] GPU memory peak: {peak_memory_mb:.2f} MB at {peak_timestamp}"
+            )
+            clear_gpu_memory()
+
+            return {
+                "segments": segments,
+                "info": info,
+                "text": text,
+                "processing_time": processing_time,
+                "peak_memory_mb": peak_memory_mb,
+                "peak_timestamp": peak_timestamp,
+            }
+
+        except HTTPException:
+            gpu_monitor.stop()
+            raise
+        except Exception as e:
+            print(f"[STT] Translation failed: {e}")
+            gpu_monitor.stop()
+            raise HTTPException(status_code=500, detail=f"Translation failed: {str(e)}")
+
+    try:
+        result = await asyncio.wait_for(
+            _process_request(), timeout=config.upload_timeout_seconds
+        )
+    except asyncio.TimeoutError:
+        print(f"[STT] Request timed out after {config.upload_timeout_seconds}s")
+        raise HTTPException(
+            status_code=status.HTTP_408_REQUEST_TIMEOUT,
+            detail="Request timed out",
+        )
+    finally:
+        if os.path.exists(filename):
+            os.remove(filename)
+
+    segments_list = [
+        Segment(start=segment.start, end=segment.end, text=segment.text)
+        for segment in result["segments"]
+    ]
+    info = result["info"]
+    text = result["text"]
+
+    if response_format == "text":
+        return Response(content=text, media_type="text/plain")
+
+    if response_format == "srt":
+        return Response(
+            content=_build_srt(segments_list, text), media_type="text/plain"
+        )
+
+    if response_format == "vtt":
+        return Response(
+            content=_build_vtt(segments_list, text), media_type="text/plain"
+        )
+
+    content = {
+        "task": "translate",
+        "language": "en",
+        "duration": info.duration,
+        "text": text,
+    }
+    if response_format == "verbose_json":
+        content.update({
+            "processing_time": result["processing_time"],
+            "gpu_peak_memory_mb": round(result["peak_memory_mb"], 2),
+            "gpu_peak_timestamp": result["peak_timestamp"],
+            "segments": [segment.model_dump() for segment in segments_list],
+        })
+
+    return JSONResponse(content=content)
 
 
 @router.get("/version", summary="Application version")
-async def get_version():
+async def version_endpoint():
     """Returns the application version read from the VERSION file."""
     version_file = Path(__file__).resolve().parent.parent.parent.parent / "VERSION"
     try:
@@ -341,4 +740,568 @@ async def get_version():
     except Exception:
         version = "unknown"
     return {"version": version}
+
+
+# ============================================================================
+# TTS Endpoints
+# ============================================================================
+
+
+@router.post(
+    "/tts/synthesize",
+    response_model=TTSSynthesizeResponse,
+    summary="Synthesize speech from text",
+    dependencies=[Depends(verify_api_key)],
+)
+async def tts_synthesize(request: Request, tts_request: TTSSynthesizeRequest):
+    """
+    Synthesize speech from text using XTTS-v2.
+
+    Uses the ModelManager to handle GPU model swapping automatically.
+    """
+    from src.core.model_manager import ModelManager, ModelType
+    from src.tts.engine import TTSEngine
+
+    model_manager: ModelManager = getattr(request.app.state, "model_manager", None)
+    if model_manager is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="ModelManager not initialized"
+        )
+
+    # Validate language
+    supported_languages = TTSEngine().supported_languages
+    if tts_request.language not in supported_languages:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported language: {tts_request.language}. Supported: {supported_languages}"
+        )
+
+    # Résolution de la voix : même logique que /v1/audio/speech —
+    # speaker_wav explicite prioritaire (clonage vocal inchangé), sinon nom
+    # de voix ou fallback sur la voix par défaut (baked into the image).
+    # Tout nom inconnu retombe sur la voix par défaut (log WARN), jamais un
+    # 500 nu ; seul un défaut absent du disque renvoie une erreur 400.
+    from src.tts.engine import SpeakerResolutionError, resolve_speaker
+
+    try:
+        resolved_speaker = resolve_speaker(tts_request.speaker_wav)
+    except SpeakerResolutionError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+
+    async def _synthesize(model: TTSEngine):
+        return await model.synthesize(
+            text=tts_request.text,
+            language=tts_request.language,
+            speaker_wav=resolved_speaker,
+            speed=tts_request.speed,
+        )
+
+    try:
+        result = await model_manager.process_request(ModelType.TTS, _synthesize)
+        return TTSSynthesizeResponse(
+            audio_path=result["audio_path"],
+            duration=result["duration"],
+            processing_time=result["processing_time"],
+            gpu_peak_memory_mb=result["gpu_peak_memory_mb"],
+        )
+    except SpeakerResolutionError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Synthesis failed: {str(e)}"
+        )
+
+
+# Mapping des formats OpenAI -> extension / codec ffmpeg
+_OPENAI_AUDIO_FORMATS = {
+    "mp3": {"ext": ".mp3", "mime": "audio/mpeg", "codec": "libmp3lame", "args": ["-q:a", "2"]},
+    "opus": {"ext": ".opus", "mime": "audio/opus", "codec": "libopus", "args": []},
+    "aac": {"ext": ".m4a", "mime": "audio/aac", "codec": "aac", "args": []},
+    "flac": {"ext": ".flac", "mime": "audio/flac", "codec": "flac", "args": []},
+    "wav": {"ext": ".wav", "mime": "audio/wav", "codec": None, "args": []},
+    "pcm": {"ext": ".pcm", "mime": "audio/L16", "codec": None, "args": []},
+}
+
+# Formats d'entrée acceptés par Whisper (validation par extension)
+_STT_INPUT_EXTENSIONS = (".wav", ".mp3", ".mp4", ".m4a", ".flac", ".ogg", ".opus", ".wma", ".aiff", ".aac")
+
+
+def _is_valid_stt_upload(filename: Optional[str]) -> bool:
+    """Vérifie que l'extension du fichier uploadé est supportée par Whisper.
+
+    Si aucune extension n'est fournie, on accepte par défaut (la validation
+    par magic bytes reste appliquée en aval).
+    """
+    if not filename:
+        return True
+    ext = Path(filename).suffix.lower()
+    return ext in _STT_INPUT_EXTENSIONS
+
+
+def _get_tts_engine(request: Request):
+    """Récupère le ModelManager depuis l'app et retourne (model_manager, erreur)."""
+    from src.core.model_manager import ModelManager
+
+    model_manager: ModelManager = getattr(request.app.state, "model_manager", None)
+    if model_manager is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="ModelManager not initialized",
+        )
+    return model_manager
+
+
+def _convert_audio(input_path: str, output_path: str, fmt: str) -> bool:
+    """Convertit un fichier WAV en format cible via ffmpeg.
+
+    Returns:
+        True si la conversion a réussi, False sinon.
+    """
+    fmt_info = _OPENAI_AUDIO_FORMATS.get(fmt)
+    if fmt_info is None or fmt_info["codec"] is None:
+        return False
+
+    if shutil.which("ffmpeg") is None:
+        return False
+
+    cmd = ["ffmpeg", "-y", "-i", input_path]
+    cmd.extend(fmt_info["args"])
+    cmd.extend(["-acodec", fmt_info["codec"], output_path])
+
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=60,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+@router.post(
+    "/v1/audio/speech",
+    summary="Synthesize speech (OpenAI TTS API compatible)",
+    dependencies=[Depends(verify_api_key)],
+    responses={
+        200: {
+            "content": {"audio/mpeg": {}, "audio/wav": {}, "audio/opus": {}, "audio/flac": {}},
+            "description": "Audio binary data",
+        }
+    },
+)
+async def openai_audio_speech(request: Request, speech_request: OpenAISpeechRequest):
+    """
+    Endpoint compatible avec l'API TTS d'OpenAI.
+
+    Accepte le format de requête OpenAI et retourne l'audio en binaire.
+    """
+    from src.core.model_manager import ModelManager, ModelType
+    from src.tts.engine import TTSEngine
+
+    model_manager = _get_tts_engine(request)
+
+    # Valider response_format (erreur OpenAI-style)
+    fmt = speech_request.response_format.lower()
+    if fmt not in _OPENAI_AUDIO_FORMATS:
+        return openai_error(
+            f"Unsupported response_format: {speech_request.response_format}. "
+            f"Supported: {list(_OPENAI_AUDIO_FORMATS.keys())}",
+            code=400,
+        )
+
+    # Résolution de la voix (avant le swap GPU pour échouer vite) :
+    #   1. voice = chemin WAV existant (clonage vocal) ;
+    #   2. voice = nom de voix existant → <TTS_SPEAKER_DIR>/<voice>.wav ;
+    #   3. tout voice inconnu (voix OpenAI standard "alloy", "echo", ... ou
+    #      nom arbitraire) → fallback voix par défaut (baked into the image,
+    #      espeak-ng) avec log WARN — aucun 400, les clients OpenAI standards
+    #      ne cassent jamais. Seul cas d'erreur : voix par défaut absente du
+    #      disque (400 OpenAI-style, jamais un 500 nu).
+    from src.tts.engine import SpeakerResolutionError, resolve_speaker
+
+    try:
+        resolved_speaker = resolve_speaker(speech_request.voice)
+    except SpeakerResolutionError as e:
+        return openai_error(str(e), code=400)
+
+    # XTTS accepte des vitesses de 0.5 à 2.0, on clamp si nécessaire
+    speed = min(max(speech_request.speed, 0.5), 2.0)
+
+    async def _synthesize(model):
+        return await model.synthesize(
+            text=speech_request.input,
+            language="fr",
+            speaker_wav=resolved_speaker,
+            speed=speed,
+        )
+
+    try:
+        result = await model_manager.process_request(ModelType.TTS, _synthesize)
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Synthesis failed: {str(e)}"
+        )
+
+    audio_path = result.get("audio_path")
+    if not audio_path or not os.path.exists(audio_path):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Synthesis succeeded but audio file not found",
+        )
+
+    fmt_info = _OPENAI_AUDIO_FORMATS[fmt]
+
+    # WAV : retourner directement le fichier
+    if fmt == "wav":
+        with open(audio_path, "rb") as f:
+            audio_data = f.read()
+        return Response(content=audio_data, media_type="audio/wav")
+
+    # PCM : raw s16le, pas de conteneur
+    if fmt == "pcm":
+        # Utiliser ffmpeg pour extraire le PCM brut
+        pcm_path = audio_path + ".pcm"
+        if shutil.which("ffmpeg") is None:
+            # Fallback WAV si ffmpeg absent
+            with open(audio_path, "rb") as f:
+                return Response(content=f.read(), media_type="audio/wav")
+        try:
+            proc = subprocess.run(
+                ["ffmpeg", "-y", "-i", audio_path, "-f", "s16le", "-ar", "24000", "-ac", "1", pcm_path],
+                capture_output=True,
+                timeout=60,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError("PCM conversion failed")
+            with open(pcm_path, "rb") as f:
+                audio_data = f.read()
+            return Response(content=audio_data, media_type="audio/L16")
+        except Exception:
+            # Fallback WAV
+            with open(audio_path, "rb") as f:
+                return Response(content=f.read(), media_type="audio/wav")
+        finally:
+            if os.path.exists(pcm_path):
+                os.remove(pcm_path)
+
+    # Autres formats (mp3, opus, aac, flac) : conversion via ffmpeg
+    output_ext = fmt_info["ext"]
+    output_path = audio_path.rsplit(".", 1)[0] + output_ext
+
+    if _convert_audio(audio_path, output_path, fmt):
+        try:
+            with open(output_path, "rb") as f:
+                audio_data = f.read()
+            return Response(content=audio_data, media_type=fmt_info["mime"])
+        finally:
+            if os.path.exists(output_path):
+                os.remove(output_path)
+
+    # Fallback WAV si conversion impossible
+    with open(audio_path, "rb") as f:
+        return Response(content=f.read(), media_type="audio/wav")
+
+
+def _get_tts_voices() -> dict:
+    """
+    Returns the list of TTS voices available in the speaker directories.
+
+    Scans ``TTS_CUSTOM_SPEAKERS_DIR`` (default ``/app/voices_custom``,
+    voix personnalisées montées depuis ./voices/ sur l'hôte) puis
+    ``TTS_SPEAKER_DIR`` (default ``/app/speakers``, voix espeak du build)
+    for ``*.wav`` files. The custom directory is scanned first; when the
+    same voice name exists in both directories, the custom one wins (the
+    duplicate from the espeak directory is dropped). The voice matching
+    ``TTS_DEFAULT_SPEAKER`` is flagged as the default. A missing or empty
+    directory simply contributes no voices (no crash).
+
+    Returns:
+        {"voices": [{"id": ..., "file": ..., "default": bool}], "count": int}
+    """
+    # NB : config importé via src.tts.engine (objet patché dans les tests)
+    from src.tts.engine import config as tts_engine_config
+
+    # Ordre : custom d'abord (prioritaire), puis espeak. getattr avec
+    # fallback pour les tests qui patchent un objet config sans l'attribut.
+    dirs = [
+        getattr(tts_engine_config, "custom_speaker_dir", None) or "",
+        tts_engine_config.speaker_dir,
+    ]
+    default_speaker = os.path.abspath(tts_engine_config.default_speaker)
+
+    voices = []
+    seen_ids: set = set()
+    for speaker_dir in dirs:
+        if not speaker_dir:
+            continue
+        try:
+            entries = sorted(os.listdir(speaker_dir))
+        except OSError:
+            # Répertoire inexistant ou illisible → pas de voix pour ce dossier
+            continue
+
+        for name in entries:
+            if not name.lower().endswith(".wav"):
+                continue
+            path = os.path.join(speaker_dir, name)
+            if not os.path.isfile(path):
+                continue
+            voice_id = name[:-4]  # retirer l'extension .wav
+            if voice_id in seen_ids:
+                # Doublon : le premier répertoire scanné (custom) gagne
+                continue
+            seen_ids.add(voice_id)
+            voices.append({
+                "id": voice_id,
+                "file": os.path.abspath(path),
+                "default": os.path.abspath(path) == default_speaker,
+            })
+
+    return {
+        "voices": voices,
+        "count": len(voices),
+    }
+
+
+# NOTE — endpoints de découverte publics : Open WebUI ping /v1/models,
+# /v1/audio/models et /v1/audio/voices SANS clé API pour la découverte des
+# modèles/voix. Ces endpoints n'exposent aucune donnée sensible (noms de
+# modèles, noms de fichiers WAV), ils sont donc volontairement publics pour
+# rester compatible avec Open WebUI. Les endpoints qui consomment des
+# ressources GPU (speech/transcribe/synthesize) restent protégés.
+@router.get(
+    "/tts/voices",
+    summary="List available TTS voices",
+)
+async def tts_voices():
+    """
+    Returns the list of TTS voices available in the speakers directory.
+
+    Scans ``TTS_SPEAKER_DIR`` (default ``/app/speakers``) for ``*.wav``
+    files. The voice matching ``TTS_DEFAULT_SPEAKER`` is flagged as the
+    default. A missing or empty directory simply returns an empty list.
+
+    Returns:
+        {"voices": [{"id": ..., "file": ..., "default": bool}], "count": int}
+    """
+    return _get_tts_voices()
+
+
+@router.get(
+    "/v1/audio/voices",
+    summary="List available TTS voices (OpenAI audio-compatible alias)",
+)
+async def openai_audio_voices():
+    """
+    Alias of ``GET /tts/voices`` for Open WebUI and OpenAI audio-compatible
+    clients. Returns the same voices list.
+    """
+    return _get_tts_voices()
+
+
+@router.get(
+    "/tts/languages",
+    summary="List supported TTS languages",
+)
+async def tts_languages():
+    """
+    Returns the list of languages supported by XTTS-v2.
+    """
+    from src.tts.engine import TTSEngine
+
+    languages = TTSEngine().supported_languages
+    return {
+        "languages": languages,
+        "count": len(languages),
+    }
+
+
+@router.get(
+    "/status",
+    response_model=SystemStatus,
+    summary="System status (loaded model, VRAM, queue)",
+    dependencies=[Depends(verify_api_key)],
+)
+async def system_status(request: Request):
+    """
+    Returns the current system status including:
+    - Currently loaded model
+    - GPU memory usage
+    - Swap status
+    - Queue length
+    """
+    from src.core.model_manager import ModelManager
+
+    model_manager: ModelManager = getattr(request.app.state, "model_manager", None)
+    if model_manager is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="ModelManager not initialized"
+        )
+
+    status_dict = model_manager.get_status()
+
+    # Build current model status
+    current_model = None
+    if status_dict["current_model"]:
+        current_model = ModelStatus(
+            name=status_dict["current_model"],
+            type=status_dict["current_model"],
+            loaded=status_dict["loaded"],
+            vram_usage_mb=status_dict["vram_used_mb"],
+        )
+
+    # Build available models list
+    available_models = []
+    # STT model
+    available_models.append(
+        ModelStatus(
+            name=config.model_size,
+            type="stt",
+            loaded=(status_dict["current_model"] == "stt"),
+            vram_usage_mb=status_dict["vram_used_mb"] if status_dict["current_model"] == "stt" else None,
+        )
+    )
+    # TTS model
+    available_models.append(
+        ModelStatus(
+            name=config.tts_model,
+            type="tts",
+            loaded=(status_dict["current_model"] == "tts"),
+            vram_usage_mb=status_dict["vram_used_mb"] if status_dict["current_model"] == "tts" else None,
+        )
+    )
+
+    return SystemStatus(
+        current_model=current_model,
+        available_models=available_models,
+        gpu_memory_total_mb=status_dict["vram_total_mb"] if "vram_total_mb" in status_dict else 0.0,
+        gpu_memory_used_mb=status_dict["vram_used_mb"],
+        is_swapping=status_dict["is_swapping"],
+        queue_length=status_dict["queue_length"],
+    )
+
+
+def _supported_models() -> list[dict]:
+    """Retourne la liste des modèles réellement supportés par ce serveur.
+
+    Les identifiants reflètent les modèles configurés : Whisper selon
+    ``MODEL_SIZE`` (config) et XTTS-v2 pour le TTS.
+    """
+    return [
+        {
+            "id": f"whisper-{config.model_size}",
+            "object": "model",
+            "created": 1677610602,
+            "owned_by": "stt-tts-server",
+        },
+        {
+            "id": "tts-1",
+            "object": "model",
+            "created": 1686647400,
+            "owned_by": "stt-tts-server",
+        },
+        {
+            "id": "tts-1-hd",
+            "object": "model",
+            "created": 1686647401,
+            "owned_by": "stt-tts-server",
+        },
+        {
+            "id": "whisper-1",
+            "object": "model",
+            "created": 1677610603,
+            "owned_by": "stt-tts-server",
+        },
+    ]
+
+
+@router.get(
+    "/v1/models",
+    summary="List available models (OpenAI-compatible)",
+)
+async def openai_list_models():
+    """
+    Returns the list of models available on the server, in the OpenAI
+    ``/v1/models`` format: ``{"object": "list", "data": [...]}``.
+    """
+    return {"object": "list", "data": _supported_models()}
+
+
+@router.get(
+    "/models",
+    summary="List available models",
+)
+async def list_models():
+    """
+    Returns the list of available models (STT and TTS) — legacy custom format.
+
+    For the OpenAI-compatible listing, use ``GET /v1/models``.
+    """
+    from src.tts.engine import XTTS_V2_LANGUAGES
+
+    models = [
+        ModelInfo(
+            id=f"whisper-{config.model_size}",
+            type="stt",
+            name=f"Whisper {config.model_size}",
+            languages=["fr", "en", "es", "de", "it", "pt", "nl", "ru", "zh", "ja"],  # Whisper supports many languages
+            vram_requirement_mb=2048.0,  # Approximate VRAM for large-v3
+        ),
+        ModelInfo(
+            id="xtts-v2",
+            type="tts",
+            name="XTTS-v2",
+            languages=XTTS_V2_LANGUAGES,
+            vram_requirement_mb=2048.0,  # Approximate VRAM for XTTS-v2
+        ),
+    ]
+
+    return {"models": models}
+
+
+@router.get(
+    "/v1/audio/models",
+    summary="List available models (OpenAI audio-compatible alias)",
+)
+async def openai_audio_models():
+    """
+    Alias of ``GET /v1/models`` for Open WebUI and OpenAI audio-compatible
+    clients. Returns the same models list.
+    """
+    return {"object": "list", "data": _supported_models()}
+
+
+@router.get(
+    "/health",
+    summary="Health check",
+)
+async def health_check(request: Request):
+    """
+    Enhanced health check that indicates which model is currently loaded.
+    """
+    from src.core.model_manager import ModelManager
+
+    model_manager: ModelManager = getattr(request.app.state, "model_manager", None)
+    
+    status_dict = model_manager.get_status() if model_manager else {}
+
+    return {
+        "status": "healthy",
+        "version": get_version(),
+        "current_model": status_dict.get("current_model"),
+        "loaded": status_dict.get("loaded", False),
+        "is_swapping": status_dict.get("is_swapping", False),
+        "queue_length": status_dict.get("queue_length", 0),
+    }
 

@@ -2,91 +2,160 @@
 
 ## Overview
 
-The STT Whisper API exposes a REST endpoint for audio file transcription. It is built with FastAPI and uses [faster-whisper](https://github.com/SYSTRAN/faster-whisper) for transcription.
+The STT Whisper API exposes REST endpoints for audio file transcription (STT) and speech synthesis (TTS). It is built with FastAPI and uses [faster-whisper](https://github.com/SYSTRAN/faster-whisper) for transcription and [XTTS-v2](https://github.com/idiap/coqui-ai-TTS) for speech synthesis, with dynamic model swapping to fit within GPU memory limits.
 
 > [!IMPORTANT]
-> The `/audio/transcriptions` endpoint is protected by an API key. The key must be provided in the HTTP header `X-API-Key` for each request.
+> **Protected endpoints** (transcription, translation, speech synthesis, `/status`) require an API key in the HTTP header `X-API-Key` (or `Authorization: Bearer <key>`).
+>
+> **Public endpoints** (model/voice discovery, languages, `/health`, `/version`) do **not** require a key. Open WebUI pings `/v1/models`, `/v1/audio/models` and `/v1/audio/voices` *without* credentials for discovery; these endpoints expose no sensitive data (model names, WAV file names), so they are intentionally public for Open WebUI compatibility.
 
 - **Base URL**: `http://localhost:9200`
 - **Interactive documentation**: `http://localhost:9200/docs` (Swagger UI)
-- **Request format**: `multipart/form-data`
+- **Request format**: `multipart/form-data` (transcription/translation) or `application/json` (TTS and status endpoints)
 
 ---
 
-## Endpoint: `POST /audio/transcriptions`
+## Endpoint Summary
 
-Transcribes an uploaded audio file. For files whose duration exceeds `CHUNK_DURATION` seconds (default: 300s), adaptive chunking is used automatically.
+### OpenAI-compatible endpoints
 
-### Authentication
+| Endpoint | Method | Auth | OpenAI compliance | Description |
+|----------|--------|------|-------------------|-------------|
+| `/v1/audio/transcriptions` | `POST` | 🔒 Protected | ✅ Compatible | Transcribe audio (multipart: file, model, language, prompt, response_format, temperature) |
+| `/v1/audio/translations` | `POST` | 🔒 Protected | ✅ Compatible | Translate audio to English (Whisper task=translate) |
+| `/v1/audio/speech` | `POST` | 🔒 Protected | ✅ Compatible | Text-to-speech, returns audio binary (JSON: input, voice, response_format, speed) |
+| `/v1/audio/voices` | `GET` | 🌐 Public | ✅ Compatible | List TTS voices (alias of `/tts/voices` — used by Open WebUI to populate the TTS voice dropdown) |
+| `/v1/audio/models` | `GET` | 🌐 Public | ✅ Compatible | List models (alias of `/v1/models` — used by Open WebUI for model discovery) |
+| `/v1/models` | `GET` | 🌐 Public | ✅ Compatible | List models in the OpenAI format `{"object": "list", "data": [...]}` |
 
-The API uses an API key transmitted via the HTTP header `X-API-Key`.
+**Why are discovery endpoints public?** Open WebUI queries the model/voice lists without sending credentials (a known behavior). Blocking them with 401 makes model/voice discovery fail in Open WebUI. These endpoints only expose non-sensitive metadata (model IDs, voice file names), so they are left public; any endpoint that consumes GPU resources (speech, transcription, translation) stays protected.
 
-| Header | Type | Required | Description |
-|--------|------|----------|-------------|
-| `X-API-Key` | `string` | ✅ | API key defined by the `API_KEY` environment variable. |
+### Custom (non-OpenAI) endpoints
 
-If the key is missing or invalid, the API returns a `401 Unauthorized` error.
+| Endpoint | Method | Auth | Description |
+|----------|--------|------|-------------|
+| `/audio/transcriptions` | `POST` | 🔒 Protected | Legacy alias of `/v1/audio/transcriptions` (kept for backward compatibility) |
+| `/tts/synthesize` | `POST` | 🔒 Protected | Synthesize speech, returns JSON metadata (audio path, duration, GPU peak) |
+| `/tts/voices` | `GET` | 🌐 Public | List the TTS voices available in the speakers directory |
+| `/tts/languages` | `GET` | 🌐 Public | List the 17 languages supported by XTTS-v2 |
+| `/models` | `GET` | 🌐 Public | List available models in the legacy custom format `{"models": [...]}` |
+| `/status` | `GET` | 🔒 Protected | System status (loaded model, VRAM, swap state, queue) — **kept protected**: it reveals system information (VRAM usage, loaded models) |
+| `/health` | `GET` | 🌐 Public | Health check (model loaded, version, queue length) — used by Docker/monitoring probes |
+| `/version` | `GET` | 🌐 Public | Application version |
 
-### Parameters
+### OpenAI error format
 
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `file` | `File` | ✅ | Audio file in WAV format |
-| `model_name` | `string` | ❌ | Model name (default: `whisper-1`). The actual model used is defined by the `MODEL_SIZE` environment variable. |
-
-### Response
-
-**Code 200 — Success**
+Errors on `/v1/*` endpoints use the OpenAI error format instead of FastAPI's default `{"detail": ...}`:
 
 ```json
 {
-  "text": "Hello world.",
-  "language": "fr",
-  "duration": 12.34,
-  "processing_time": 3.21,
-  "gpu_peak_memory_mb": 1024.56,
-  "gpu_peak_timestamp": "14:32:01.234"
+  "error": {
+    "message": "Unsupported response_format: xml. Supported: ['json', 'text', 'verbose_json', 'srt', 'vtt']",
+    "type": "invalid_request_error",
+    "code": 400
+  }
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `text` | `string` | Complete transcribed text |
-| `language` | `string` | Detected language (ISO 639-1 code, e.g.: `fr`, `en`) |
-| `duration` | `float` | Audio duration in seconds |
-| `processing_time` | `float` | Processing time in seconds |
-| `gpu_peak_memory_mb` | `float` | GPU memory usage peak in MB |
-| `gpu_peak_timestamp` | `string \| null` | GPU memory peak timestamp (format `HH:MM:SS.mmm`) |
+---
+
+## Endpoint: `POST /v1/audio/transcriptions`
+
+Transcribes an uploaded audio file (OpenAI-compatible). For files whose duration exceeds `CHUNK_DURATION` seconds (default: 300s), adaptive chunking is used automatically. The legacy alias `POST /audio/transcriptions` behaves identically.
+
+### Authentication
+
+The API uses an API key transmitted via the HTTP header `X-API-Key` (or `Authorization: Bearer <key>`).
+
+If the key is missing or invalid, the API returns a `401 Unauthorized` error.
+
+### Parameters (multipart/form-data)
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `file` | `File` | ✅ | Audio file (WAV, MP3, FLAC, OGG, M4A, MP4, WMA, AIFF — validated by magic bytes) |
+| `model` | `string` | ❌ | Model name (default: `whisper-1`). The actual model used is defined by the `MODEL_SIZE` environment variable. |
+| `language` | `string` | ❌ | Language code (ISO 639-1) to force. Default: auto-detect. |
+| `prompt` | `string` | ❌ | Optional prompt to bias the transcription (phrases, vocabulary). |
+| `response_format` | `string` | ❌ | `json` (default), `text`, `verbose_json`, `srt`, `vtt` |
+| `temperature` | `float` | ❌ | Sampling temperature (default: `0.0`) |
+| `model_name` | `string` | ❌ | **Legacy** alias of `model`, kept for backward compatibility. |
+
+### Response
+
+**`response_format=json` (default) — Code 200**
+
+```json
+{
+  "task": "transcribe",
+  "language": "fr",
+  "duration": 12.34,
+  "text": "Hello world."
+}
+```
+
+**`response_format=text` — Code 200** — raw transcribed text (`text/plain`).
+
+**`response_format=verbose_json` — Code 200** — adds segments and server metrics:
+
+```json
+{
+  "task": "transcribe",
+  "language": "fr",
+  "duration": 12.34,
+  "text": "Hello world.",
+  "processing_time": 3.21,
+  "gpu_peak_memory_mb": 1024.56,
+  "gpu_peak_timestamp": "14:32:01.234",
+  "segments": [
+    {"start": 0.0, "end": 2.5, "text": "Hello "},
+    {"start": 2.5, "end": 5.0, "text": "world."}
+  ]
+}
+```
+
+**`response_format=srt` / `vtt` — Code 200** — subtitle file (`text/plain`), built from the segments with timestamps.
 
 ### Request Examples
 
-#### curl
+#### curl (JSON, default)
 
 ```bash
-curl -X POST http://localhost:9200/audio/transcriptions \
+curl -X POST http://localhost:9200/v1/audio/transcriptions \
   -H "X-API-Key: your-api-key" \
   -F "file=@sample.wav" \
-  -F "model_name=whisper-1"
+  -F "model=whisper-1" \
+  -F "language=fr"
 ```
 
-#### Python (requests)
+#### curl (SRT subtitles)
+
+```bash
+curl -X POST http://localhost:9200/v1/audio/transcriptions \
+  -H "X-API-Key: your-api-key" \
+  -F "file=@sample.wav" \
+  -F "response_format=srt" \
+  --output sample.srt
+```
+
+#### Python (openai client)
 
 ```python
-import requests
+from openai import OpenAI
 
-url = "http://localhost:9200/audio/transcriptions"
-headers = {"X-API-Key": "your-api-key"}
+client = OpenAI(
+    base_url="http://localhost:9200/v1",
+    api_key="your-api-key",
+)
 
 with open("sample.wav", "rb") as f:
-    files = {"file": ("sample.wav", f, "audio/wav")}
-    data = {"model_name": "whisper-1"}
-    response = requests.post(url, files=files, data=data, headers=headers)
-
-if response.status_code == 200:
-    result = response.json()
-    print(result["text"])
-else:
-    print(f"Error {response.status_code}: {response.json()}")
+    result = client.audio.transcriptions.create(
+        model="whisper-1",
+        file=f,
+        language="fr",
+        response_format="verbose_json",
+    )
+print(result.text)
 ```
 
 ### Error Codes
@@ -94,47 +163,534 @@ else:
 | Code | Description |
 |------|-------------|
 | `200` | Successful transcription |
+| `400` | Invalid `response_format` or unsupported file type (OpenAI error format) |
 | `401` | Missing or invalid API key |
-| `422` | Validation error (missing file, invalid format) |
+| `415` | Unsupported audio format (magic bytes validation) |
+| `422` | Validation error (missing file) |
 | `500` | Internal error (transcription failure, unrecoverable OOM) |
+
+---
+
+## Endpoint: `POST /v1/audio/translations`
+
+Translates an uploaded audio file to English (OpenAI-compatible, Whisper `task=translate`). Same multipart fields as `/v1/audio/transcriptions` (except `language`, which is ignored for translation).
+
+### Parameters (multipart/form-data)
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `file` | `File` | ✅ | Audio file |
+| `model` | `string` | ❌ | Model name (default: `whisper-1`) |
+| `prompt` | `string` | ❌ | Optional prompt to bias the translation |
+| `response_format` | `string` | ❌ | `json` (default), `text`, `verbose_json`, `srt`, `vtt` |
+| `temperature` | `float` | ❌ | Sampling temperature (default: `0.0`) |
+
+### Response
+
+**Code 200 — `response_format=json` (default)**
+
+```json
+{
+  "task": "translate",
+  "language": "en",
+  "duration": 12.34,
+  "text": "Hello world."
+}
+```
+
+### Request Example
+
+```bash
+curl -X POST http://localhost:9200/v1/audio/translations \
+  -H "X-API-Key: your-api-key" \
+  -F "file=@french_sample.wav" \
+  -F "model=whisper-1"
+```
+
+### Error Codes
+
+| Code | Description |
+|------|-------------|
+| `200` | Successful translation |
+| `400` | Invalid `response_format` or unsupported file type (OpenAI error format) |
+| `401` | Missing or invalid API key |
+| `415` | Unsupported audio format |
+| `500` | Internal error (translation failure) |
+
+---
+
+## Endpoint: `POST /v1/audio/speech`
+
+**OpenAI TTS API compatible** — Returns audio binary data directly. This endpoint follows the OpenAI TTS API format, making it compatible with Open WebUI, Home Assistant, and other tools that support the OpenAI TTS API.
+
+### Authentication
+
+The API uses an API key transmitted via the HTTP header `X-API-Key` (or `Authorization: Bearer <key>`).
+
+### Parameters
+
+The request body is JSON.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `model` | `string` | ❌ | Model name (default: `tts-1`). Ignored — the actual model used is XTTS-v2. |
+| `input` | `string` | ✅ | Text to synthesize (1 to 4096 characters) |
+| `voice` | `string` | ❌ | Voice name or WAV path. A name like `mon_voice` is resolved to `<TTS_SPEAKER_DIR>/mon_voice.wav` (see `GET /tts/voices` for the list of built-in voices). Any unknown voice — including the standard OpenAI voices (`alloy`, `echo`, ...) — falls back to the container's default voice with a `WARN` log (see below); this endpoint never returns a `400` for an unknown voice. |
+| `response_format` | `string` | ❌ | Audio format: `mp3` (default), `opus`, `aac`, `flac`, `wav`, or `pcm` |
+| `speed` | `float` | ❌ | Playback speed between `0.25` and `4.0`, default `1.0` (clamped to XTTS range `0.5`-`2.0`) |
+
+### Built-in voices
+
+The image ships with several reference voices generated at build time with espeak-ng (deterministic, no downloads — see `Docker/dockerfile`). They are listed by `GET /tts/voices`:
+
+| Voice ID | Description |
+|----------|-------------|
+| `default_fr` | Default French voice (fallback reference — do not rename) |
+| `fr_homme` | Male French voice (`fr-m`, 150 wpm) |
+| `fr_femme` | Female French voice (`fr-f`, 150 wpm) |
+| `fr_rapide` | French voice, fast speed (200 wpm) |
+| `fr_lent` | French voice, slow speed (120 wpm) |
+
+### `GET /tts/voices`
+
+Returns the voices available in the two speaker directories: `TTS_CUSTOM_SPEAKERS_DIR` (default `/app/voices_custom`, custom voices mounted from the host `./voices/` folder) and `TTS_SPEAKER_DIR` (default `/app/speakers`, built-in espeak voices). The custom directory is scanned first; if the same voice name exists in both directories, the custom one wins. Protected by the API key, like the other TTS endpoints. The voice matching `TTS_DEFAULT_SPEAKER` is flagged `default: true`. A missing or empty directory simply contributes no voices.
+
+```bash
+curl http://192.168.0.100:9200/tts/voices -H "X-API-Key: your-api-key"
+```
+
+```json
+{
+  "voices": [
+    {"id": "default_fr", "file": "/app/speakers/default_fr.wav", "default": true},
+    {"id": "fr_femme", "file": "/app/speakers/fr_femme.wav", "default": false},
+    {"id": "fr_homme", "file": "/app/speakers/fr_homme.wav", "default": false},
+    {"id": "fr_lent", "file": "/app/speakers/fr_lent.wav", "default": false},
+    {"id": "fr_rapide", "file": "/app/speakers/fr_rapide.wav", "default": false}
+  ],
+  "count": 5
+}
+```
+
+### `GET /v1/audio/voices`
+
+Alias of `GET /tts/voices` in the OpenAI audio-compatible route namespace. Returns the exact same response. Used by **Open WebUI** to populate the TTS voice dropdown.
+
+```bash
+curl http://192.168.0.100:9200/v1/audio/voices -H "X-API-Key: your-api-key"
+```
+
+### Voice resolution & default voice
+
+XTTS-v2 performs **zero-shot voice cloning**: every synthesis needs a reference WAV describing the target voice. This endpoint resolves the voice in the following order (also applies to `POST /tts/synthesize`):
+
+1. **Explicit reference WAV** — a `speaker_wav` path (via `/tts/synthesize`) is used as-is, unchanged (voice cloning).
+2. **Named voice** — `voice: "fr_homme"` is resolved to `<TTS_CUSTOM_SPEAKERS_DIR>/fr_homme.wav` first (custom voices, from the host `./voices/` folder), then `<TTS_SPEAKER_DIR>/fr_homme.wav` (built-in espeak voices) if that file exists. When both directories contain the same name, the custom voice wins.
+3. **Default voice (universal fallback)** — any unknown voice name — including the standard OpenAI voices (`alloy`, `echo`, `fable`, `onyx`, `nova`, `shimmer`) and arbitrary names like `"bob"` — falls back to the container's default voice `TTS_DEFAULT_SPEAKER` (default `/app/speakers/default_fr.wav`) with a `WARN` log (`INFO` for the known OpenAI names). This deliberate permissiveness guarantees that OpenAI-standard clients (openai libs, Open WebUI) never break on a `400`. A log line `[TTS] Voix par défaut utilisée` is emitted at INFO level when no voice is provided at all.
+
+If the default voice file is missing (e.g. custom image built without the espeak-ng step), TTS requests fail with a `400` error explaining how to fix it — never a bare `500`.
+
+**Adding your own voices**: drop one or more WAV files (mono, 16-24 kHz, 6-10 s of clean speech works best) into the `./voices/` folder on the host — it is mounted to `/app/voices_custom` (`TTS_CUSTOM_SPEAKERS_DIR`) — or, alternatively, copy them into the container's speakers directory (`docker cp alice.wav stt-container:/app/speakers/`). The voice is immediately listed by `GET /tts/voices` and usable by name:
+
+```bash
+curl http://192.168.0.100:9200/v1/audio/speech \
+  -H "X-API-Key: your-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{"input":"Bonjour","voice":"alice","response_format":"mp3"}' \
+  --output speech.mp3
+```
+
+This synthesizes with `/app/speakers/alice.wav` as the voice reference.
+
+**Replacing the default voice with a high-quality sample**: the default voice (`default_fr.wav`) is generated at build time with espeak-ng and sounds artificial. For a natural French voice from France with XTTS-v2 quality, you can either:
+
+1. **Generate it with the provided script** (uses XTTS-v2 to synthesize a French phrase with your reference speaker):
+   ```bash
+   docker exec -it stt-container python scripts/generate_default_voice.py \
+     --speaker-wav /path/to/your_french_speaker.wav --yes
+   ```
+
+2. **Replace it manually** with a high-quality sample:
+   ```bash
+   docker cp your_french_voice.wav stt-container:/app/speakers/default_fr.wav
+   docker restart stt-container
+   ```
+
+See [docs/DEPLOYMENT.md](DEPLOYMENT.md#default-voice-quality) for more details.
+
+### Response
+
+**Code 200 — Success**
+
+Returns binary audio data with the appropriate `Content-Type` header:
+
+| `response_format` | Content-Type |
+|-------------------|--------------|
+| `mp3` | `audio/mpeg` |
+| `opus` | `audio/opus` |
+| `aac` | `audio/aac` |
+| `flac` | `audio/flac` |
+| `wav` | `audio/wav` |
+| `pcm` | `audio/L16` |
+
+> [!NOTE]
+> If `ffmpeg` is not available or the conversion fails, the endpoint falls back to `audio/wav`.
+
+### Request Examples
+
+#### curl (MP3 output)
+
+```bash
+curl http://192.168.0.100:9200/v1/audio/speech \
+  -H "X-API-Key: your-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"tts-1","input":"Bonjour le monde","voice":"alloy","response_format":"mp3"}' \
+  --output speech.mp3
+```
+
+#### Python (openai client)
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://192.168.0.100:9200/v1",
+    api_key="your-api-key"
+)
+
+response = client.audio.speech.create(
+    model="tts-1",
+    input="Bonjour le monde",
+    voice="alloy",
+    response_format="mp3"
+)
+
+response.stream_to_file("speech.mp3")
+```
+
+#### Open WebUI Configuration
+
+In Open WebUI, configure the TTS engine:
+
+1. Go to **Admin Panel** → **Settings** → **Audio**
+2. Set **TTS Engine** to **OpenAI**
+3. Set **TTS API Base URL** to `http://192.168.0.100:9200/v1`
+4. Set **TTS API Key** to your API key
+5. Select a model (e.g., `tts-1`)
+
+### Error Codes
+
+| Code | Description |
+|------|-------------|
+| `200` | Successful synthesis, returns audio binary |
+| `400` | Unsupported `response_format` (OpenAI error format) |
+| `401` | Missing or invalid API key |
+| `422` | Validation error (missing `input`, `speed` out of range) |
+| `500` | Internal error (synthesis failure) |
 
 #### Error Response Example
 
 ```json
 {
-  "detail": "Transcription failed: CUDA out of memory"
+  "error": {
+    "message": "Unsupported response_format: xyz. Supported: ['mp3', 'opus', 'aac', 'flac', 'wav', 'pcm']",
+    "type": "invalid_request_error",
+    "code": 400
+  }
 }
 ```
 
 ---
 
-## Chunking Behavior
+## Endpoint: `GET /v1/models`
 
-For audio files whose duration exceeds `CHUNK_DURATION` seconds:
+Returns the list of models available on the server in the OpenAI `/v1/models` format.
 
-1. The audio is split into chunks of `CHUNK_DURATION` seconds with `CHUNK_OVERLAP` seconds of overlap.
-2. Each chunk is transcribed independently with retry/fallback logic.
-3. Segments are reassembled with adjusted timestamps.
-4. GPU memory is cleaned between each chunk.
+### Authentication
+
+The API uses an API key transmitted via the HTTP header `X-API-Key` (or `Authorization: Bearer <key>`).
+
+### Response
+
+**Code 200 — Success**
+
+```json
+{
+  "object": "list",
+  "data": [
+    {"id": "whisper-large-v3", "object": "model", "created": 1677610602, "owned_by": "stt-tts-server"},
+    {"id": "tts-1", "object": "model", "created": 1686647400, "owned_by": "stt-tts-server"},
+    {"id": "tts-1-hd", "object": "model", "created": 1686647401, "owned_by": "stt-tts-server"},
+    {"id": "whisper-1", "object": "model", "created": 1677610603, "owned_by": "stt-tts-server"}
+  ]
+}
+```
+
+> [!NOTE]
+> The Whisper model ID reflects the `MODEL_SIZE` environment variable (default: `large-v3`). The `tts-1`/`tts-1-hd` identifiers are accepted for OpenAI client compatibility; the underlying model is XTTS-v2.
+
+### Request Example
+
+```bash
+curl http://localhost:9200/v1/models \
+  -H "X-API-Key: your-api-key"
+```
+
+### Error Codes
+
+| Code | Description |
+|------|-------------|
+| `200` | Success |
+| `401` | Missing or invalid API key |
 
 ---
 
-## OOM Management
+## Endpoint: `POST /tts/synthesize`
 
-In case of GPU memory error (OOM):
+Synthesizes speech from text using the XTTS-v2 model. The audio file is saved in `TTS_OUTPUT_DIR` (default: `/output/TTS_output`).
 
-1. **Attempts 1-2**: Retry with the current compute type on GPU.
-2. **Attempt 3**: Automatic fallback to CPU with `int8` (if `FALLBACK_TO_CPU=true`).
-3. Batch size is reduced on each failure if `BATCH_SIZE` is defined.
+### Authentication
+
+The API uses an API key transmitted via the HTTP header `X-API-Key` (or `Authorization: Bearer <key>`).
+
+### Parameters
+
+The request body is JSON.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `text` | `string` | ✅ | Text to synthesize (1 to 5000 characters) |
+| `language` | `string` | ❌ | Language code (ISO 639-1), default `fr`. Must be one of the 17 supported languages (see `GET /tts/languages`). |
+| `speaker_wav` | `string \| null` | ❌ | Path to a reference WAV file for voice cloning (optional) |
+| `speed` | `float` | ❌ | Playback speed, between `0.5` and `2.0`, default `1.0` |
+
+### Response
+
+**Code 200 — Success**
+
+```json
+{
+  "audio_path": "/output/TTS_output/tts_250101_120000.wav",
+  "duration": 3.45,
+  "processing_time": 1.23,
+  "gpu_peak_memory_mb": 1024.56
+}
+```
+
+### Request Example
+
+```bash
+curl -X POST http://localhost:9200/tts/synthesize \
+  -H "X-API-Key: your-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "text": "Bonjour le monde.",
+    "language": "fr",
+    "speaker_wav": null,
+    "speed": 1.0
+  }'
+```
+
+### Error Codes
+
+| Code | Description |
+|------|-------------|
+| `200` | Successful synthesis |
+| `400` | Validation error (empty text, text > 5000 chars, unsupported language, speed out of range) |
+| `401` | Missing or invalid API key |
+| `422` | Validation error (missing field, invalid body) |
+| `500` | Internal error (synthesis failure, model not loaded) |
 
 ---
 
-## Results Saving
+## Endpoint: `GET /tts/languages`
 
-Each transcription is saved in `OUTPUT_DIR/STT_output/` with the format:
+Returns the list of languages supported by XTTS-v2 (17 languages).
 
+### Authentication
+
+The API uses an API key transmitted via the HTTP header `X-API-Key` (or `Authorization: Bearer <key>`).
+
+### Response
+
+**Code 200 — Success**
+
+```json
+{
+  "languages": ["en", "es", "fr", "de", "it", "pt", "pl", "tr", "ru", "nl", "cs", "ar", "zh-cn", "ja", "hu", "ko", "hi"],
+  "count": 17
+}
 ```
-YYMMDD_HHMM_original_name.txt
+
+### Request Example
+
+```bash
+curl -X GET http://localhost:9200/tts/languages \
+  -H "X-API-Key: your-api-key"
 ```
 
-The file contains a header with metadata (model, device, duration, processing time, GPU memory peak) followed by the transcribed text.
+---
+
+## Endpoint: `GET /models` (legacy custom format)
+
+Returns the list of models available in the service (STT and TTS) in the legacy custom format. For the OpenAI-compatible listing, use `GET /v1/models`.
+
+### Authentication
+
+The API uses an API key transmitted via the HTTP header `X-API-Key` (or `Authorization: Bearer <key>`).
+
+### Response
+
+**Code 200 — Success**
+
+```json
+{
+  "models": [
+    {
+      "id": "whisper-large-v3",
+      "type": "stt",
+      "name": "Whisper large-v3",
+      "languages": ["fr", "en", "es", "de", "it", "pt", "nl", "ru", "zh", "ja"],
+      "vram_requirement_mb": 2048.0
+    },
+    {
+      "id": "xtts-v2",
+      "type": "tts",
+      "name": "XTTS-v2",
+      "languages": ["en", "es", "fr", "de", "it", "pt", "pl", "tr", "ru", "nl", "cs", "ar", "zh-cn", "ja", "hu", "ko", "hi"],
+      "vram_requirement_mb": 2048.0
+    }
+  ]
+}
+```
+
+### Request Example
+
+```bash
+curl -X GET http://localhost:9200/models \
+  -H "X-API-Key: your-api-key"
+```
+
+---
+
+## Endpoint: `GET /status`
+
+Returns the current system status: the model currently loaded in memory, GPU memory usage, whether a model swap is in progress, and the number of queued requests.
+
+### Authentication
+
+The API uses an API key transmitted via the HTTP header `X-API-Key` (or `Authorization: Bearer <key>`).
+
+### Response
+
+**Code 200 — Success**
+
+```json
+{
+  "current_model": {
+    "name": "stt",
+    "type": "stt",
+    "loaded": true,
+    "vram_usage_mb": 2048.0
+  },
+  "available_models": [
+    {
+      "name": "large-v3",
+      "type": "stt",
+      "loaded": true,
+      "vram_usage_mb": 2048.0
+    },
+    {
+      "name": "tts_models/multilingual/multi-dataset/xtts_v2",
+      "type": "tts",
+      "loaded": false,
+      "vram_usage_mb": null
+    }
+  ],
+  "gpu_memory_total_mb": 4096.0,
+  "gpu_memory_used_mb": 2048.0,
+  "is_swapping": false,
+  "queue_length": 0
+}
+```
+
+### Request Example
+
+```bash
+curl -X GET http://localhost:9200/status \
+  -H "X-API-Key: your-api-key"
+```
+
+---
+
+## Endpoint: `GET /health`
+
+Enhanced health check that indicates which model is currently loaded and the state of the model manager.
+
+### Authentication
+
+The API uses an API key transmitted via the HTTP header `X-API-Key` (or `Authorization: Bearer <key>`).
+
+### Response
+
+**Code 200 — Success**
+
+```json
+{
+  "status": "healthy",
+  "version": "1.1.0",
+  "current_model": "stt",
+  "loaded": true,
+  "is_swapping": false,
+  "queue_length": 0
+}
+```
+
+### Request Example
+
+```bash
+curl -X GET http://localhost:9200/health \
+  -H "X-API-Key: your-api-key"
+```
+
+---
+
+## Endpoint: `GET /version`
+
+Returns the application version read from the `VERSION` file.
+
+### Request Example
+
+```bash
+curl -X GET http://localhost:9200/version
+```
+
+---
+
+## Dynamic Model Swap
+
+### How It Works
+
+The service can host two types of models:
+
+- **STT**: Whisper (transcription)
+- **TTS**: XTTS-v2 (speech synthesis)
+
+Because of GPU memory constraints (e.g. 4 GB VRAM), **only one model is loaded at a time**. The `ModelManager` handles the model lifecycle automatically:
+
+1. **At startup**, the default model (defined by `DEFAULT_MODEL`, `stt` or `tts`) is loaded.
+2. **When you call the other endpoint** (e.g. `/v1/audio/speech` while the STT model is loaded), the `ModelManager` automatically:
+   - waits for in-progress requests,
+   - unloads the current model and frees VRAM (`torch.cuda.empty_cache()`),
+   - loads the required model.
+3. **During a swap**, new requests are queued: they wait until the swap is complete before being processed. The `GET /status` and `GET /health` endpoints indicate the swap state (`is_swapping`) and the queue length (`queue_length`).
+4. **After inactivity**: if the non-default model has not been used for `SWAP_TIMEOUT_MINUTES` minutes (default: 30), it is automatically unloaded and the default model is reloaded. Any new request on the other model triggers a new swap.
+
+### Swap Behavior Example
+
+| Scenario | Result |
+|----------|--------|
+| STT loaded, call `/v1/audio/speech` | STT is unloaded, XTTS-v2 is loaded, then the synthesis is executed |
+| STT loaded, call `/v1/audio/transcriptions` | No swap, transcription is executed immediately |
+| TTS loaded, 30 min of inactivity (`SWAP_TIMEOUT_MINUTES=30`) | XTTS-v2 is unloaded, Whisper is reloaded automatically |
+| Swap in progress + new request | The request waits in the queue until the swap completes |

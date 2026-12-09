@@ -60,12 +60,20 @@ log_success "Dossier ${DEPLOY_DIR} créé"
 FILES_COPIED=0
 DIRS_COPIED=0
 
-# 1. Copier src/
+# 1. Copier src/ (avec exclusions: caches Python, artefacts)
+# NOTE: on copie depuis le disque de travail (pas git archive) pour inclure
+# les fichiers non suivis par git (ex: src/core/, src/tts/, src/__init__.py)
 log_info "Copie de src/..."
-cp -r "${PROJECT_ROOT}/src" "${DEPLOY_PATH}/src"
-FILES_COPIED=$((FILES_COPIED + $(find "${PROJECT_ROOT}/src" -type f | wc -l)))
+mkdir -p "${DEPLOY_PATH}/src"
+rsync -a \
+    --exclude='__pycache__/' \
+    --exclude='*.pyc' \
+    --exclude='.pytest_cache/' \
+    --exclude='.DS_Store' \
+    "${PROJECT_ROOT}/src/" "${DEPLOY_PATH}/src/"
+FILES_COPIED=$((FILES_COPIED + $(find "${DEPLOY_PATH}/src" -type f | wc -l)))
 DIRS_COPIED=$((DIRS_COPIED + 1))
-log_success "src/ copié"
+log_success "src/ copié (caches Python exclus)"
 
 # 2. Copier Docker/
 log_info "Copie de Docker/..."
@@ -105,26 +113,86 @@ DIRS_COPIED=$((DIRS_COPIED + 1))
 # 3. Copier docs/ (optionnel)
 if [ -d "${PROJECT_ROOT}/docs" ]; then
     log_info "Copie de docs/..."
-    cp -r "${PROJECT_ROOT}/docs" "${DEPLOY_PATH}/docs"
-    FILES_COPIED=$((FILES_COPIED + $(find "${PROJECT_ROOT}/docs" -type f | wc -l)))
+    mkdir -p "${DEPLOY_PATH}/docs"
+    rsync -a --exclude='.DS_Store' "${PROJECT_ROOT}/docs/" "${DEPLOY_PATH}/docs/"
+    FILES_COPIED=$((FILES_COPIED + $(find "${DEPLOY_PATH}/docs" -type f | wc -l)))
     DIRS_COPIED=$((DIRS_COPIED + 1))
     log_success "docs/ copié"
 else
     log_warning "docs/ n'existe pas (optionnel)"
 fi
 
+# 3bis. Copier tests/ (optionnel, utile pour valider le déploiement)
+if [ -d "${PROJECT_ROOT}/tests" ]; then
+    log_info "Copie de tests/..."
+    mkdir -p "${DEPLOY_PATH}/tests"
+    rsync -a \
+        --exclude='__pycache__/' \
+        --exclude='*.pyc' \
+        --exclude='.pytest_cache/' \
+        --exclude='.DS_Store' \
+        "${PROJECT_ROOT}/tests/" "${DEPLOY_PATH}/tests/"
+    FILES_COPIED=$((FILES_COPIED + $(find "${DEPLOY_PATH}/tests" -type f | wc -l)))
+    DIRS_COPIED=$((DIRS_COPIED + 1))
+    log_success "tests/ copié"
+else
+    log_warning "tests/ n'existe pas (optionnel)"
+fi
+
+# 3ter. Copier VERSION, LICENSE.txt et pytest.ini (optionnels)
+for file in VERSION LICENSE.txt pytest.ini; do
+    if [ -f "${PROJECT_ROOT}/${file}" ]; then
+        cp "${PROJECT_ROOT}/${file}" "${DEPLOY_PATH}/"
+        FILES_COPIED=$((FILES_COPIED + 1))
+        log_success "${file} copié"
+    else
+        log_warning "${file} n'existe pas (optionnel)"
+    fi
+done
+
+# 3quater. Copier speakers/ si présent (optionnel: voix de référence pour TTS)
+# Les modèles Whisper/XTTS sont téléchargés au runtime, ils ne sont JAMAIS exportés.
+if [ -d "${PROJECT_ROOT}/speakers" ]; then
+    log_info "Copie de speakers/ (voix de référence TTS)..."
+    mkdir -p "${DEPLOY_PATH}/speakers"
+    rsync -a --exclude='.DS_Store' "${PROJECT_ROOT}/speakers/" "${DEPLOY_PATH}/speakers/"
+    FILES_COPIED=$((FILES_COPIED + $(find "${DEPLOY_PATH}/speakers" -type f | wc -l)))
+    DIRS_COPIED=$((DIRS_COPIED + 1))
+    log_success "speakers/ copié"
+else
+    log_warning "speakers/ n'existe pas (optionnel: créé au runtime si nécessaire)"
+fi
+
+# 3quinquies. Copier voices/ si présent (voix personnalisées utilisateur, montées
+# dans le conteneur via le volume ./voices:/app/voices_custom du compose)
+if [ -d "${PROJECT_ROOT}/voices" ]; then
+    log_info "Copie de voices/ (voix personnalisées utilisateur)..."
+    mkdir -p "${DEPLOY_PATH}/voices"
+    rsync -a --exclude='.DS_Store' "${PROJECT_ROOT}/voices/" "${DEPLOY_PATH}/voices/"
+    FILES_COPIED=$((FILES_COPIED + $(find "${DEPLOY_PATH}/voices" -type f | wc -l)))
+    DIRS_COPIED=$((DIRS_COPIED + 1))
+    log_success "voices/ copié"
+else
+    log_warning "voices/ n'existe pas (optionnel: déposez vos WAV personnalisés dans ./voices/ avant déploiement, cf. compose volume ./voices:/app/voices_custom)"
+fi
+
 # 4. Copier scripts/ (optionnel)
 if [ -d "${PROJECT_ROOT}/scripts" ]; then
     log_info "Copie de scripts/..."
     mkdir -p "${DEPLOY_PATH}/scripts"
-    # Copier uniquement les scripts de monitoring
-    for script in "${PROJECT_ROOT}"/scripts/monitor-*.sh; do
+    # Copier les scripts de monitoring et la génération de voix par défaut
+    # (export-deploy.sh est exclu: utilitaire de cette machine, pas de déploiement)
+    for script in "${PROJECT_ROOT}"/scripts/monitor-*.sh "${PROJECT_ROOT}"/scripts/generate_default_voice.py; do
         if [ -f "$script" ]; then
             cp "$script" "${DEPLOY_PATH}/scripts/"
             FILES_COPIED=$((FILES_COPIED + 1))
             chmod +x "${DEPLOY_PATH}/scripts/$(basename "$script")"
         fi
     done
+    # Vérification: generate_default_voice.py est requis par le dockerfile (build)
+    if [ ! -f "${DEPLOY_PATH}/scripts/generate_default_voice.py" ]; then
+        log_warning "scripts/generate_default_voice.py manquant (utilisé pendant le build Docker pour générer la voix par défaut)!"
+    fi
     DIRS_COPIED=$((DIRS_COPIED + 1))
     log_success "scripts/ copié"
 else
@@ -177,13 +245,19 @@ cat > "${DEPLOY_PATH}/DEPLOY_README.md" << 'EOF'
 ```
 deploy_YYYYMMDD_HHMMSS/
 ├── compose.yaml            # Configuration Docker Compose (pour Dockge)
-├── compose.template.yaml   # Template de configuration
-├── src/                    # Code source de l'application
+├── compose.template.yaml   # Template de configuration (TTS/DEFAULT_MODEL/SWAP_TIMEOUT)
+├── src/                    # Code source de l'application (STT + TTS + core/model_manager)
 ├── Docker/                 # Configuration Docker
-│   ├── dockerfile
-│   └── requirements.txt
-├── docs/                   # Documentation
-├── scripts/                # Scripts de monitoring
+│   ├── dockerfile          # (libsndfile1, espeak-ng, génération multi-voix, cache XTTS)
+│   └── requirements.txt    # (coqui-tts, torch/torchaudio/transformers épinglés)
+├── tests/                  # Tests (STT, TTS, model_manager, endpoints OpenAI, génération voix)
+├── docs/                   # Documentation (DEPLOYMENT, ENV_CONFIG, API)
+├── scripts/                # Scripts de monitoring + generate_default_voice.py
+├── voices/                 # Voix personnalisées utilisateur (montées dans /app/voices_custom)
+├── speakers/               # Voix de référence TTS (si présent)
+├── pytest.ini              # Configuration pytest (pour valider le déploiement)
+├── VERSION                 # Version de l'application
+├── LICENSE.txt             # Licence
 ├── README.md              # Documentation principale
 ├── deploy.sh              # Script de déploiement rapide
 └── DEPLOY_README.md       # Ce fichier
@@ -235,6 +309,37 @@ docker compose ps
 ### Variables d'environnement
 
 Créez un fichier `.env` à la racine du dossier de déploiement si nécessaire.
+Voir `docs/ENV_CONFIG.md` pour la liste exhaustive. Variables principales :
+
+- `MODEL_SIZE`, `DEVICE`, `COMPUTE_TYPE` — modèle et accélération Whisper
+- `DEFAULT_MODEL` — modèle chargé au démarrage (`stt` ou `tts`)
+- `SWAP_TIMEOUT_MINUTES` — minutes d'inactivité avant swap vers le modèle par défaut
+- `TTS_MODEL` — modèle XTTS-v2
+- `TTS_SPEAKER_DIR` — répertoire des voix de référence espeak (`/app/speakers`)
+- `TTS_CUSTOM_SPEAKERS_DIR` — répertoire des voix personnalisées (`/app/voices_custom`, prioritaires sur espeak)
+- `TTS_DEFAULT_SPEAKER` — voix TTS utilisée par défaut (ex. `fr_fr_denise`)
+- `TTS_OUTPUT_DIR` — dossier de sortie des audios générés
+- `COQUI_TOS_AGREED` — accepter la licence CPML (obligatoire en headless)
+- `WHISPER_MODEL_DIR` — cache faster-whisper (persisté dans `/app/models/whisper`)
+- `TTS_MODEL_DIR` — cache XTTS-v2 (persisté dans `/app/models/tts`)
+
+### Voix personnalisées
+
+Déposez vos fichiers WAV dans `voices/` (ex. `fr_fr_denise.wav` → voix `fr_fr_denise`).
+Le compose monte `./voices` dans `/app/voices_custom` (variable `TTS_CUSTOM_SPEAKERS_DIR`).
+**Ne montez PAS de volume sur `/app/speakers`** — l'image contient déjà la voix par défaut
+générée pendant le build (`scripts/generate_default_voice.py`, espeak-ng).
+
+### Modèles persistés (Whisper + XTTS-v2, ~5 Go)
+
+Les modèles sont téléchargés au premier démarrage et **persistés dans `/app/models`**
+via un volume hôte (défini dans `compose.yaml`) :
+
+- `/app/models/whisper` — cache faster-whisper (`WHISPER_MODEL_DIR`)
+- `/app/models/tts` — cache XTTS-v2 (`TTS_MODEL_DIR`)
+
+Adaptez le chemin hôte dans `compose.yaml` (ex. `/mnt/Nvme_Apps/Faster_Whisper/Models:/app/models`).
+En cas de changement de chemin hôte, les modèles seront retéléchargés.
 
 ### Ports
 
@@ -251,6 +356,15 @@ Des scripts de monitoring sont disponibles dans `scripts/`:
 Utilisation:
 ```bash
 ./scripts/monitor-gpu.sh
+```
+
+## Validation
+
+Les tests sont inclus (`tests/`) ainsi que la configuration pytest (`pytest.ini`) :
+
+```bash
+pip install -r Docker/requirements.txt
+pytest
 ```
 
 ## Dépannage
@@ -343,6 +457,11 @@ echo "  - Fichiers copiés: ${FILES_COPIED}"
 echo ""
 log_info "Contenu du dossier:"
 ls -lh "${DEPLOY_PATH}" | tail -n +2
+echo ""
+log_info "Fichiers exportés (src/, tests/, docs/):"
+find "${DEPLOY_PATH}/src" "${DEPLOY_PATH}/tests" "${DEPLOY_PATH}/docs" -type f 2>/dev/null | sed "s|${DEPLOY_PATH}/||" | sort
+echo ""
+log_info "Note: les modèles Whisper/XTTS ne sont PAS exportés (téléchargés au runtime)"
 echo ""
 log_info "Prochaines étapes:"
 echo "  1. cd ${DEPLOY_DIR}"

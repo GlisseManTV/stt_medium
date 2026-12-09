@@ -30,6 +30,21 @@ services:
       - DEVICE=cuda                      # Device : cuda (GPU) ou cpu
       - COMPUTE_TYPE=int8_float16        # Type de calcul : float16, int8_float16, int8
       
+      # === Configuration des modèles ===
+      - DEFAULT_MODEL=stt                # Modèle chargé au démarrage (stt ou tts)
+      - SWAP_TIMEOUT_MINUTES=30          # Minutes d'inactivité avant swap vers le modèle par défaut
+
+      # === Configuration TTS ===
+      - TTS_MODEL=tts_models/multilingual/multi-dataset/xtts_v2  # Modèle TTS XTTS-v2
+      - TTS_SPEAKER_DIR=/app/speakers    # Répertoire des fichiers audio de référence pour clonage vocal
+      - TTS_CUSTOM_SPEAKERS_DIR=/app/voices_custom  # Voix personnalisées (montées depuis ./voices/ sur l'hôte) — prioritaires sur les voix espeak
+      - TTS_OUTPUT_DIR=/output/TTS_output # Répertoire de sortie pour les fichiers audio TTS
+      - COQUI_TOS_AGREED=1               # Accepte la licence CPML non-commerciale (nécessaire en headless pour éviter l'invite interactive)
+
+      # === Stockage des modèles (persisté via volume hôte) ===
+      - WHISPER_MODEL_DIR=/app/models/whisper   # Cache faster-whisper (download_root)
+      - TTS_MODEL_DIR=/app/models/tts           # TTS_HOME coqui-tts (XTTS-v2)
+
       # === Configuration sortie ===
       - OUTPUT_DIR=/output               # Répertoire de sortie dans le container
       - BATCH_SIZE=2                     # Taille du batch (réduire si OOM)
@@ -46,9 +61,23 @@ services:
       
       # === Volumes (à adapter selon votre système) ===
       # - /chemin/vers/vos/outputs:/output
-      # - ~/.cache/whisper:/root/.cache/whisper
+      # - /chemin/vers/vos/models:/app/models
     volumes:
       - ./output:/output
-      - ~/.cache/whisper:/root/.cache/whisper
+      # Voix personnalisées : monter ./voices/ (dossier à la racine du projet)
+      # dans un répertoire SÉPARÉ de /app/speakers — un montage hôte sur
+      # /app/speakers masquerait la voix par défaut espeak générée pendant le
+      # build (régression 400). L'app scanne les deux répertoires : custom
+      # d'abord (prioritaire), puis espeak. Déposez vos WAV dans ./voices/
+      # (ex. fr_fr_denise.wav → voix "fr_fr_denise"). Adapter le chemin hôte
+      # selon votre déploiement (ex. /mnt/pool/stt-whisper/voices).
+      - ./voices:/app/voices_custom
+      # NB : NE PAS monter un volume sur /app/speakers — l'image contient
+      # déjà la voix par défaut générée pendant le build (default_fr.wav,
+      # espeak-ng). Pour y ajouter des voix sans montage, utiliser
+      # docker cp vers /app/speakers du container.
+      # Modèles persistés (Whisper + XTTS-v2, ~5 Go) — adapter le chemin hôte,
+      # ex. /mnt/Nvme_Apps/Faster_Whisper/Models:/app/models
+      - /mnt/Nvme_Apps/Faster_Whisper/Models:/app/models
     container_name: stt-container
 networks: {}
