@@ -577,6 +577,8 @@ curl -X GET http://localhost:9200/models \
 
 Returns the current system status: the model currently loaded in memory, GPU memory usage, whether a model swap is in progress, and the number of queued requests.
 
+> **Keep-both mode**: when `KEEP_BOTH_MODELS=true`, both models (STT + TTS) are loaded at startup and stay in memory. The response then reports `"keep_both": true` and `"loaded_models": ["stt", "tts"]` — no swap ever occurs (the `SWAP_TIMEOUT_MINUTES` timer is disabled). In the default swap mode, `keep_both` is `false` and `loaded_models` contains at most one model.
+
 ### Authentication
 
 The API uses an API key transmitted via the HTTP header `X-API-Key` (or `Authorization: Bearer <key>`).
@@ -610,7 +612,9 @@ The API uses an API key transmitted via the HTTP header `X-API-Key` (or `Authori
   "gpu_memory_total_mb": 4096.0,
   "gpu_memory_used_mb": 2048.0,
   "is_swapping": false,
-  "queue_length": 0
+  "queue_length": 0,
+  "keep_both": false,
+  "loaded_models": ["stt"]
 }
 ```
 
@@ -642,7 +646,9 @@ The API uses an API key transmitted via the HTTP header `X-API-Key` (or `Authori
   "current_model": "stt",
   "loaded": true,
   "is_swapping": false,
-  "queue_length": 0
+  "queue_length": 0,
+  "keep_both": false,
+  "loaded_models": ["stt"]
 }
 ```
 
@@ -685,6 +691,15 @@ Because of GPU memory constraints (e.g. 4 GB VRAM), **only one model is loaded a
    - loads the required model.
 3. **During a swap**, new requests are queued: they wait until the swap is complete before being processed. The `GET /status` and `GET /health` endpoints indicate the swap state (`is_swapping`) and the queue length (`queue_length`).
 4. **After inactivity**: if the non-default model has not been used for `SWAP_TIMEOUT_MINUTES` minutes (default: 30), it is automatically unloaded and the default model is reloaded. Any new request on the other model triggers a new swap.
+
+### Keep-Both Mode (`KEEP_BOTH_MODELS=true`)
+
+On GPUs with enough free VRAM (~4.8 GB for both models + ~1 GB safety margin), both models can be kept loaded simultaneously to eliminate swap latency:
+
+- **At startup**, both STT and TTS models are loaded (default model first).
+- **No swap, no timeout timer**: requests to either endpoint are served immediately.
+- **Automatic fallback**: if free VRAM is insufficient at startup, the server logs a WARN and falls back to the classic single-model swap mode — no crash.
+- `GET /status` and `GET /health` report `keep_both: true` and `loaded_models: ["stt", "tts"]`.
 
 ### Swap Behavior Example
 

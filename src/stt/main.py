@@ -134,6 +134,7 @@ async def lifespan(app: FastAPI):
     model_manager = ModelManager(
         default_model=default_model,
         swap_timeout_minutes=config.swap_timeout_minutes,
+        keep_both=config.keep_both_models,
     )
 
     # Register engines — registration only, NO loading here. Only the default
@@ -146,12 +147,15 @@ async def lifespan(app: FastAPI):
     # Store in app state
     app.state.model_manager = model_manager
 
-    # Pre-load ONLY the default model (single-model VRAM constraint)
+    # Startup loading: keep-both mode loads both models (with VRAM check and
+    # automatic fallback to single-model swap mode); otherwise pre-load ONLY
+    # the default model (single-model VRAM constraint).
     try:
-        await model_manager.get_model(default_model)
-        logger.info(
-            "[ACTION] Modèle par défaut (%s) pré-chargé au démarrage", default_model.value
-        )
+        if not await model_manager.startup_load():
+            await model_manager.get_model(default_model)
+            logger.info(
+                "[ACTION] Modèle par défaut (%s) pré-chargé au démarrage", default_model.value
+            )
     except Exception as e:
         logger.error("[ACTION] Échec du pré-chargement du modèle %s: %s", default_model.value, e)
 

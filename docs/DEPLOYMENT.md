@@ -183,6 +183,21 @@ These metrics allow you to monitor memory consumption and adjust `CHUNK_DURATION
 2. **VRAM < 8 GB**: Reduce `CHUNK_DURATION` to `180` or `120`.
 3. **Very long files (> 1h)**: Use `CHUNK_DURATION=120` and `FALLBACK_TO_CPU=true`.
 
+### VRAM Budget — Keep Both Models (`KEEP_BOTH_MODELS=true`)
+
+To eliminate swap latency between STT and TTS, both models can be kept loaded in VRAM simultaneously. Estimated budget:
+
+| Model | Peak VRAM |
+|-------|-----------|
+| Whisper large-v3 (`int8_float16`) | ~2.3 GB |
+| XTTS-v2 | ~1.8–2.5 GB |
+| **Total** | **~4.8 GB** |
+
+**Recommended margins**: keep at least ~1 GB of free VRAM on top of the models (~5.8 GB free at startup) to account for other GPU processes (e.g. Ollama), CUDA context overhead and peak usage during inference.
+
+- On an 8 GB GPU with ~4.3 GB free at startup (other processes running), `KEEP_BOTH_MODELS=true` is **too tight** — prefer the default swap mode (`KEEP_BOTH_MODELS=false`).
+- If enabled anyway and free VRAM is insufficient at startup, the server logs a WARN and automatically falls back to the classic single-model swap mode (no crash). Check with `nvidia-smi` before enabling.
+
 ### Security
 
 - Expose the API only behind a reverse proxy (nginx, traefik) in production.

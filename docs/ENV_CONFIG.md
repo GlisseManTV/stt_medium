@@ -22,8 +22,9 @@
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DEFAULT_MODEL` | `stt` | Model loaded at startup (`stt` or `tts`). Only one model is loaded at a time due to GPU memory limits. |
-| `SWAP_TIMEOUT_MINUTES` | `30` | Minutes of inactivity before swapping back to the default model. When the non-default model is not used for this duration, it is unloaded and the default model is reloaded. |
+| `DEFAULT_MODEL` | `stt` | Model loaded at startup (`stt` or `tts`). Only one model is loaded at a time due to GPU memory limits (unless `KEEP_BOTH_MODELS=true`). |
+| `SWAP_TIMEOUT_MINUTES` | `30` | Minutes of inactivity before swapping back to the default model. When the non-default model is not used for this duration, it is unloaded and the default model is reloaded. Disabled when `KEEP_BOTH_MODELS=true`. |
+| `KEEP_BOTH_MODELS` | `false` | `true` = charge STT+TTS simultaneously at startup (no swap, no timeout timer — eliminates swap latency); requires ~4.8 GB of free VRAM (Whisper large-v3 ~2.3 GB + XTTS-v2 ~2.5 GB), plus ~1 GB safety margin. If not enough free VRAM is available, the server logs a WARN and automatically falls back to the classic single-model swap mode. `false` = dynamic swap (default, unchanged behavior). |
 
 ## Model Storage Variables
 
@@ -64,6 +65,19 @@ Models are downloaded **once** on first use, then served from this directory. Mo
 | `BATCH_SIZE` | `None` | Batch size for `BatchedInferencePipeline`. |
 
 ## Recommendations for 8 GB VRAM
+
+### Keep Both Models Loaded (`KEEP_BOTH_MODELS=true`)
+
+To eliminate swap latency between transcription and speech synthesis, both models can stay loaded simultaneously. VRAM budget estimate:
+
+| Component | VRAM (peak) |
+|-----------|-------------|
+| Whisper large-v3 (`int8_float16`) | ~2.3 GB |
+| XTTS-v2 | ~1.8–2.5 GB |
+| **Total (both models)** | **~4.8 GB** |
+| Recommended safety margin (other GPU processes, CUDA overhead) | ~1 GB |
+
+**Requirements**: at least ~5.8 GB of free VRAM at startup. On an 8 GB GPU shared with other processes (e.g. Ollama), this is tight: check free VRAM before enabling (`nvidia-smi`). If insufficient, the server falls back automatically to swap mode (WARN log at startup) — no crash, just the classic behavior.
 
 ### Default Configuration (recommended)
 ```bash

@@ -24,6 +24,9 @@ class STTConfig:
     # Model manager settings
     default_model: str = os.getenv("DEFAULT_MODEL", "stt")
     swap_timeout_minutes: int = int(os.getenv("SWAP_TIMEOUT_MINUTES", 30))
+    # true = charge STT+TTS simultanément (nécessite ~5 Go VRAM libre),
+    # false = swap dynamique (un seul modèle chargé à la fois)
+    keep_both_models: bool = os.getenv("KEEP_BOTH_MODELS", "false").strip().lower() == "true"
     
     # TTS settings
     tts_model: str = os.getenv("TTS_MODEL", "tts_models/multilingual/multi-dataset/xtts_v2")

@@ -1161,6 +1161,12 @@ async def system_status(request: Request):
             vram_usage_mb=status_dict["vram_used_mb"],
         )
 
+    # Modèles chargés en mode keep-both (compat : absent du dict → mode swap)
+    loaded_models = status_dict.get("loaded_models") or []
+
+    def _is_loaded(model_type: str) -> bool:
+        return model_type in loaded_models or status_dict["current_model"] == model_type
+
     # Build available models list
     available_models = []
     # STT model
@@ -1168,8 +1174,8 @@ async def system_status(request: Request):
         ModelStatus(
             name=config.model_size,
             type="stt",
-            loaded=(status_dict["current_model"] == "stt"),
-            vram_usage_mb=status_dict["vram_used_mb"] if status_dict["current_model"] == "stt" else None,
+            loaded=_is_loaded("stt"),
+            vram_usage_mb=status_dict["vram_used_mb"] if _is_loaded("stt") else None,
         )
     )
     # TTS model
@@ -1177,8 +1183,8 @@ async def system_status(request: Request):
         ModelStatus(
             name=config.tts_model,
             type="tts",
-            loaded=(status_dict["current_model"] == "tts"),
-            vram_usage_mb=status_dict["vram_used_mb"] if status_dict["current_model"] == "tts" else None,
+            loaded=_is_loaded("tts"),
+            vram_usage_mb=status_dict["vram_used_mb"] if _is_loaded("tts") else None,
         )
     )
 
@@ -1189,6 +1195,8 @@ async def system_status(request: Request):
         gpu_memory_used_mb=status_dict["vram_used_mb"],
         is_swapping=status_dict["is_swapping"],
         queue_length=status_dict["queue_length"],
+        keep_both=status_dict.get("keep_both", False),
+        loaded_models=loaded_models,
     )
 
 
@@ -1303,5 +1311,7 @@ async def health_check(request: Request):
         "loaded": status_dict.get("loaded", False),
         "is_swapping": status_dict.get("is_swapping", False),
         "queue_length": status_dict.get("queue_length", 0),
+        "keep_both": status_dict.get("keep_both", False),
+        "loaded_models": status_dict.get("loaded_models", []),
     }
 

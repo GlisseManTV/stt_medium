@@ -145,6 +145,14 @@ class SystemStatus(BaseModel):
     gpu_memory_used_mb: float = Field(..., description="Mémoire GPU utilisée en MB")
     is_swapping: bool = Field(..., description="Un swap de modèle est-il en cours ?")
     queue_length: int = Field(..., description="Nombre de requêtes en attente")
+    keep_both: bool = Field(
+        default=False,
+        description="Mode keep-both actif : les deux modèles (STT+TTS) restent chargés simultanément",
+    )
+    loaded_models: list[str] = Field(
+        default_factory=list,
+        description="Liste des modèles chargés en mémoire (ex. ['stt', 'tts'] en mode keep-both)",
+    )
 
     class Config:
         json_schema_extra = {

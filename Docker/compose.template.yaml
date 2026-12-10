@@ -33,6 +33,7 @@ services:
       # === Configuration des modèles ===
       - DEFAULT_MODEL=stt                # Modèle chargé au démarrage (stt ou tts)
       - SWAP_TIMEOUT_MINUTES=30          # Minutes d'inactivité avant swap vers le modèle par défaut
+      - KEEP_BOTH_MODELS=false           # true = charge STT+TTS simultanément (nécessite ~5 Go VRAM libre), false = swap dynamique
 
       # === Configuration TTS ===
       - TTS_MODEL=tts_models/multilingual/multi-dataset/xtts_v2  # Modèle TTS XTTS-v2

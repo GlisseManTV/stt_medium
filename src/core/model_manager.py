@@ -1,5 +1,6 @@
 """Model lifecycle manager with dynamic GPU swap."""
 
+import os
 from enum import Enum
 import asyncio
 import time
@@ -7,6 +8,12 @@ import logging
 from typing import Optional, Any, Callable
 
 logger = logging.getLogger(__name__)
+
+# Estimation VRAM (Go) requise pour charger le second modèle en mode keep-both :
+# Whisper large-v3 (~2,3 Go) + XTTS-v2 (~2,5 Go) ≈ 4,8 Go, arrondi à 5 Go.
+KEEP_BOTH_REQUIRED_VRAM_GB = 5.0
+# Marge de sécurité VRAM (Go) devant rester libre après le chargement des deux modèles.
+KEEP_BOTH_VRAM_MARGIN_GB = 1.0
 
 
 def _vram_gb() -> tuple:
@@ -35,17 +42,32 @@ class ModelManager:
     - Timeout timer: after SWAP_TIMEOUT_MINUTES without using the non-default model,
       unloads it and reloads the default model
     - Queue: in-progress requests finish, new ones wait for the swap
+
+    Mode "keep both" (env KEEP_BOTH_MODELS=true, ou paramètre keep_both=True) :
+    les DEUX modèles restent chargés en mémoire simultanément, le swap et le
+    timer de timeout sont désactivés. Si la VRAM libre est insuffisante, le
+    manager retombe automatiquement sur le mode swap classique.
     """
 
-    def __init__(self, default_model: ModelType = ModelType.STT, swap_timeout_minutes: int = 30):
+    def __init__(
+        self,
+        default_model: ModelType = ModelType.STT,
+        swap_timeout_minutes: int = 30,
+        keep_both: Optional[bool] = None,
+    ):
         """Initialize the model manager.
 
         Args:
             default_model: The model to fallback to after timeout
             swap_timeout_minutes: Minutes of inactivity before auto-swap to default
+            keep_both: If True, keep both models loaded (no swap). Defaults to
+                the KEEP_BOTH_MODELS environment variable (false if unset).
         """
+        if keep_both is None:
+            keep_both = os.getenv("KEEP_BOTH_MODELS", "false").strip().lower() == "true"
         self.default_model = default_model
         self.swap_timeout_minutes = swap_timeout_minutes
+        self.keep_both = keep_both
         
         # Engine registry
         self.engines = {}
@@ -53,6 +75,8 @@ class ModelManager:
         # Model state
         self.current_model: Optional[ModelType] = None
         self.loaded_model: Optional[Any] = None
+        # Modèles chargés en mode keep-both (vide sinon)
+        self.loaded_models: set = set()
         
         # Concurrency control
         self.lock = asyncio.Lock()
@@ -63,11 +87,18 @@ class ModelManager:
         self.timeout_task: Optional[asyncio.Task] = None
         self.last_access_time: float = time.time()
         
-        logger.info(
-            "[MANAGER] Initialisé — modèle par défaut=%s, timeout=%smin",
-            default_model.value,
-            swap_timeout_minutes,
-        )
+        if keep_both:
+            logger.info(
+                "[MANAGER] Initialisé — Mode KEEP_BOTH activé — modèle par défaut=%s, "
+                "timeout swap désactivé",
+                default_model.value,
+            )
+        else:
+            logger.info(
+                "[MANAGER] Initialisé — modèle par défaut=%s, timeout=%smin",
+                default_model.value,
+                swap_timeout_minutes,
+            )
 
     def register_engine(self, model_type: ModelType, engine: Any):
         """Register an engine (STT or TTS) for a model type.
@@ -79,10 +110,143 @@ class ModelManager:
         self.engines[model_type] = engine
         logger.info("[MANAGER] Engine enregistré: %s", model_type.value)
 
+    def _get_engine(self, model_type: ModelType):
+        """Return the engine instance for a model type, or None."""
+        return self.engines.get(model_type)
+
+    async def startup_load(self) -> bool:
+        """Load models at startup, honoring the keep-both mode.
+
+        In keep-both mode: load both models sequentially, checking free VRAM
+        before the second one. If VRAM is insufficient, log a WARN and fall
+        back to the classic single-model (swap) behavior.
+
+        Returns:
+            True if keep-both mode ended up active (both models loaded),
+            False otherwise (single model loaded, or plain startup failure).
+        """
+        if not self.keep_both:
+            return False
+
+        logger.info("[MANAGER] Mode KEEP_BOTH activé — chargement des 2 modèles...")
+
+        # Load both models, default first
+        order = [self.default_model]
+        other = ModelType.TTS if self.default_model == ModelType.STT else ModelType.STT
+        order.append(other)
+
+        try:
+            for model_type in order:
+                engine = self._get_engine(model_type)
+                if engine is None:
+                    raise ValueError(
+                        f"No engine registered for model type: {model_type.value}"
+                    )
+
+                # VRAM check before loading the second model
+                if len(self.loaded_models) > 0:
+                    ok, msg = self._check_vram_for_keep_both(model_type)
+                    if not ok:
+                        logger.warning(
+                            "[MANAGER] %s — fallback swap classique (un seul modèle chargé)",
+                            msg,
+                        )
+                        # Keep what is already loaded, act like single-model mode
+                        self.keep_both = False
+                        return False
+
+                await self.load_model(model_type)
+                self.loaded_models.add(model_type)
+                # Track the most recently loaded as "current" for compatibility
+                self.current_model = model_type
+                self.loaded_model = engine
+
+                free_gb, _ = _vram_gb()
+                logger.info(
+                    "[MANAGER] %s chargé — VRAM libre: %.2f Go",
+                    model_type.value,
+                    free_gb,
+                )
+
+            logger.info(
+                "[MANAGER] Les 2 modèles sont actifs, swap désactivé — "
+                "VRAM libre: %.2f Go",
+                _vram_gb()[0],
+            )
+            return True
+        except Exception as e:
+            logger.error(
+                "[MANAGER] Échec du chargement keep-both: %s — "
+                "fallback swap classique",
+                e,
+            )
+            # Partial failure: fall back to classic single-model mode
+            self.keep_both = False
+            return False
+
+    def _check_vram_for_keep_both(self, model_type: ModelType) -> tuple:
+        """Check that enough free VRAM remains for keep-both mode.
+
+        Estimation: free VRAM must cover KEEP_BOTH_REQUIRED_VRAM_GB minus
+        KEEP_BOTH_VRAM_MARGIN_GB. If VRAM info is unavailable, the check is
+        skipped (returns True) — never crash on missing telemetry.
+
+        Returns:
+            (ok, message)
+        """
+        free_gb, total_gb = _vram_gb()
+        if total_gb <= 0:
+            # VRAM info unavailable (no CUDA / torch error): don't block.
+            logger.warning(
+                "[MANAGER] Information VRAM indisponible pour %s — "
+                "chargement proceed sans vérification",
+                model_type.value,
+            )
+            return True, "VRAM indisponible"
+
+        required = max(KEEP_BOTH_REQUIRED_VRAM_GB - KEEP_BOTH_VRAM_MARGIN_GB, 0.0)
+        # Marge à préserver : GPU free - 1 Go
+        if free_gb - KEEP_BOTH_VRAM_MARGIN_GB < required:
+            return False, (
+                f"Vérification VRAM pour {model_type.value}: libre={free_gb:.1f} Go, "
+                f"estimation requise={KEEP_BOTH_REQUIRED_VRAM_GB:.1f} Go → INSUFFISANT"
+            )
+        return True, f"Vérification VRAM pour {model_type.value}: libre={free_gb:.1f} Go → OK"
+
+    async def unload_all_models(self):
+        """Unload every model loaded in keep-both mode."""
+        async with self.lock:
+            for model_type in list(self.loaded_models):
+                engine = self._get_engine(model_type)
+                if engine and hasattr(engine, "unload"):
+                    try:
+                        await engine.unload()
+                        logger.info("[MANAGER] %s déchargé", model_type.value)
+                    except Exception as e:
+                        logger.warning(
+                            "[MANAGER] Échec du déchargement %s: %s",
+                            model_type.value,
+                            e,
+                        )
+            self.loaded_models.clear()
+            self.current_model = None
+            self.loaded_model = None
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    torch.cuda.synchronize()
+            except Exception as e:
+                logger.warning("[MANAGER] Échec du nettoyage GPU: %s", e)
+
     async def get_model(self, model_type: ModelType) -> Any:
         """Get a model with swap if necessary.
 
-        If the requested model is not loaded:
+        In keep-both mode, if the model is already loaded it is returned
+        directly (no swap). If it is not loaded (edge case), it is loaded
+        on demand without unloading the other model.
+
+        If the requested model is not loaded (swap mode):
         1. Mark is_swapping = True
         2. Wait for in-progress requests to finish
         3. Unload current model (del + torch.cuda.empty_cache())
@@ -97,11 +261,32 @@ class ModelManager:
             The loaded model instance
         """
         async with self.lock:
+            # Keep-both mode: model already loaded? Return it, no swap, no timer.
+            if self.keep_both and model_type in self.loaded_models:
+                engine = self._get_engine(model_type)
+                if engine is not None:
+                    self.last_access_time = time.time()
+                    return engine
+
             # If already loaded, just update access time
             if self.current_model == model_type and self.loaded_model is not None:
                 self.last_access_time = time.time()
-                self._start_timeout_timer()
+                if not self.keep_both:
+                    self._start_timeout_timer()
                 return self.loaded_model
+
+            # Keep-both mode: load on demand WITHOUT unloading the other model
+            if self.keep_both:
+                engine = self._get_engine(model_type)
+                if engine is None:
+                    raise ValueError(
+                        f"No engine registered for model type: {model_type.value}"
+                    )
+                await self.load_model(model_type)
+                self.loaded_models.add(model_type)
+                self.current_model = model_type
+                self.loaded_model = engine
+                return engine
 
             # Mark swapping in progress
             self.is_swapping = True
@@ -139,9 +324,12 @@ class ModelManager:
             self.current_model = model_type
             self.is_swapping = False
             self.last_access_time = time.time()
+            if self.keep_both:
+                self.loaded_models.add(model_type)
             
-            # Restart timeout timer
-            self._start_timeout_timer()
+            # Restart timeout timer (disabled in keep-both mode)
+            if not self.keep_both:
+                self._start_timeout_timer()
             
             free_gb, _ = _vram_gb()
             logger.info(
@@ -153,6 +341,10 @@ class ModelManager:
 
     async def unload_current_model(self):
         """Unload the current model and free VRAM."""
+        if self.keep_both:
+            # Keep-both mode: unload ALL loaded models
+            await self.unload_all_models()
+            return
         if self.loaded_model is None:
             return
 
@@ -247,7 +439,12 @@ class ModelManager:
             self.timeout_task.cancel()
 
     def _start_timeout_timer(self):
-        """Start the timeout timer for automatic swap."""
+        """Start the timeout timer for automatic swap.
+
+        No-op in keep-both mode: both models stay loaded, no timeout swap.
+        """
+        if self.keep_both:
+            return
         # Cancel existing timer if any
         if self.timeout_task is not None and not self.timeout_task.done():
             self.timeout_task.cancel()
@@ -308,4 +505,7 @@ class ModelManager:
             "vram_used_mb": round(vram_used, 2),
             "vram_total_mb": round(vram_total, 2),
             "timeout_minutes": self.swap_timeout_minutes,
+            # Mode keep-both : liste des modèles chargés (ex. ["stt", "tts"])
+            "keep_both": self.keep_both,
+            "loaded_models": sorted(m.value for m in self.loaded_models),
         }
