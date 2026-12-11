@@ -134,7 +134,11 @@ async def synthesize(
         )
 
     try:
-        result = await model_manager.process_request(ModelType.TTS, _synthesize)
+        # evict_on_oom: en cas d'OOM CUDA, le manager décharge STT pour libérer
+        # la VRAM puis réessaie la synthèse une seule fois.
+        result = await model_manager.process_request(
+            ModelType.TTS, _synthesize, evict_on_oom=True
+        )
 
         return {
             "audio_path": result["audio_path"],

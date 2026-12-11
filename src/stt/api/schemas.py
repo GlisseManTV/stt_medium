@@ -153,6 +153,14 @@ class SystemStatus(BaseModel):
         default_factory=list,
         description="Liste des modèles chargés en mémoire (ex. ['stt', 'tts'] en mode keep-both)",
     )
+    oom_eviction: bool = Field(
+        default=False,
+        description="Éviction OOM active : en cas d'OOM CUDA, l'autre modèle est déchargé puis la requête est réessayée une fois",
+    )
+    evicted_models: list[str] = Field(
+        default_factory=list,
+        description="Modèles déchargés après un OOM et en attente de rechargement (vide si les deux sont chargés)",
+    )
 
     class Config:
         json_schema_extra = {

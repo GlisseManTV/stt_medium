@@ -65,7 +65,7 @@ def mock_model_manager():
     """ModelManager mock avec un synthesize qui retourne un WAV factice."""
     manager = MagicMock()
 
-    async def fake_process_request(model_type, request_func):
+    async def fake_process_request(model_type, request_func, **kwargs):
         fake_model = MagicMock()
 
         async def fake_synthesize(text=None, language=None, speaker_wav=None, speed=None, **kwargs):

@@ -11,7 +11,6 @@ sys.modules['torch'] = mock_torch
 
 from src.stt.core.memory import (
     get_gpu_vram_gb,
-    calculate_optimal_chunk_size,
     clear_gpu_memory,
     get_process_gpu_memory_mb,
     GPUMemoryMonitor,
@@ -29,15 +28,50 @@ class TestGetGpuVramGb:
         assert result == 0.0
         mock_is_available.assert_called_once()
 
-    @patch("src.stt.core.memory.torch.cuda.memory_reserved")
-    @patch("src.stt.core.memory.torch.cuda.memory_allocated")
-    @patch("src.stt.core.memory.torch.cuda.get_device_properties")
+    @patch("src.stt.core.memory.torch.cuda.mem_get_info")
     @patch("src.stt.core.memory.torch.cuda.is_available")
-    def test_gpu_available_with_sufficient_vram(
-        self, mock_is_available, mock_get_props, mock_allocated, mock_reserved
+    def test_get_gpu_vram_gb_uses_mem_get_info(
+        self, mock_is_available, mock_mem_get_info
     ):
-        """Test avec GPU disponible et VRAM suffisante."""
+        """Test que get_gpu_vram_gb() utilise mem_get_info (VRAM libre driver)."""
         mock_is_available.return_value = True
+        # 3 GB libres sur 8 GB totaux (mesure driver, tous processus inclus)
+        mock_mem_get_info.return_value = (3 * 1024**3, 8 * 1024**3)
+
+        result = get_gpu_vram_gb()
+
+        assert result == 3.0
+        mock_mem_get_info.assert_called_once_with(0)
+        mock_is_available.assert_called_once()
+
+    @patch("src.stt.core.memory.torch.cuda.mem_get_info")
+    @patch("src.stt.core.memory.torch.cuda.is_available")
+    def test_low_free_vram_returns_actual_free(self, mock_is_available, mock_mem_get_info):
+        """Test que la VRAM libre réellement faible est retournée sans surestimation."""
+        mock_is_available.return_value = True
+        # 0.3 GB libres — l'ancienne implémentation retournait 50% du total.
+        mock_mem_get_info.return_value = (0.3 * 1024**3, 8 * 1024**3)
+
+        result = get_gpu_vram_gb()
+
+        assert abs(result - 0.3) < 1e-9
+
+    @patch("src.stt.core.memory.torch.cuda.memory_allocated")
+    @patch("src.stt.core.memory.torch.cuda.memory_reserved")
+    @patch("src.stt.core.memory.torch.cuda.get_device_properties")
+    @patch("src.stt.core.memory.torch.cuda.mem_get_info")
+    @patch("src.stt.core.memory.torch.cuda.is_available")
+    def test_mem_get_info_failure_falls_back_to_counters(
+        self,
+        mock_is_available,
+        mock_mem_get_info,
+        mock_get_props,
+        mock_reserved,
+        mock_allocated,
+    ):
+        """Test que mem_get_info en échec retombe sur les compteurs PyTorch."""
+        mock_is_available.return_value = True
+        mock_mem_get_info.side_effect = RuntimeError("driver error")
         mock_reserved.return_value = 1024**3  # 1 GB reserved
         mock_allocated.return_value = 2 * 1024**3  # 2 GB allocated
 
@@ -48,96 +82,25 @@ class TestGetGpuVramGb:
 
         result = get_gpu_vram_gb()
 
-        # 8 GB total - 2 GB allocated - 1 GB reserved = 5 GB available
+        # Fallback: 8 GB total - 2 GB allocated - 1 GB reserved = 5 GB
         assert result == 5.0
-        mock_is_available.assert_called_once()
-        mock_get_props.assert_called_once_with(0)
 
-    @patch("src.stt.core.memory.torch.cuda.memory_reserved")
-    @patch("src.stt.core.memory.torch.cuda.memory_allocated")
-    @patch("src.stt.core.memory.torch.cuda.get_device_properties")
+    @patch("src.stt.core.memory.torch.cuda.mem_get_info")
     @patch("src.stt.core.memory.torch.cuda.is_available")
-    def test_gpu_available_low_vram_uses_conservative_estimate(
-        self, mock_is_available, mock_get_props, mock_allocated, mock_reserved
+    def test_mem_get_info_and_counters_failure_returns_zero(
+        self, mock_is_available, mock_mem_get_info
     ):
-        """Test avec VRAM faible, utilise l'estimation conservatrice."""
+        """Test que mem_get_info + fallback en échec retourne 0.0."""
         mock_is_available.return_value = True
-        mock_reserved.return_value = 4 * 1024**3  # 4 GB reserved
-        mock_allocated.return_value = 5 * 1024**3  # 5 GB allocated
+        mock_mem_get_info.side_effect = RuntimeError("driver error")
 
-        # Simuler 8 GB total VRAM
-        mock_props = Mock()
-        mock_props.total_memory = 8 * 1024**3
-        mock_get_props.return_value = mock_props
+        with patch(
+            "src.stt.core.memory.torch.cuda.get_device_properties",
+            side_effect=RuntimeError("no props"),
+        ):
+            result = get_gpu_vram_gb()
 
-        result = get_gpu_vram_gb()
-
-        # 8 GB total - 5 GB allocated - 4 GB reserved = -1 GB available
-        # Comme available < 1.0, utilise 50% de total = 4 GB
-        assert result == 4.0
-
-
-class TestCalculateOptimalChunkSize:
-    """Tests pour calculate_optimal_chunk_size()."""
-
-    def test_low_vram_returns_minimum_chunk(self):
-        """Test avec VRAM faible, retourne le chunk minimum (60s)."""
-        # 2 GB available, modèle large-v3 (2 GB) => 0 GB remaining
-        result = calculate_optimal_chunk_size(2.0, "large-v3")
-        assert result == 60
-
-    def test_negative_remaining_vram_returns_minimum(self):
-        """Test avec VRAM négative après modèle, retourne le minimum."""
-        # 1 GB available, modèle large-v3 (2 GB) => -1 GB remaining
-        result = calculate_optimal_chunk_size(1.0, "large-v3")
-        assert result == 60
-
-    def test_medium_vram_calculates_correctly(self):
-        """Test avec VRAM moyenne, calcule correctement."""
-        # 4 GB available, modèle medium (1.2 GB) => 2.8 GB remaining
-        # 2.8 GB * 1024 = 2867 MB / 150 MB per minute = ~19 minutes
-        # 19 minutes * 60 = 1140 seconds, borné à 600s
-        result = calculate_optimal_chunk_size(4.0, "medium")
-        assert result == 600  # Maximum bound
-
-    def test_high_vram_calculates_correctly(self):
-        """Test avec VRAM élevée, calcule correctement."""
-        # 16 GB available, modèle large-v3 (2 GB) => 14 GB remaining
-        # 14 GB * 1024 = 14336 MB / 150 MB per minute = ~95 minutes
-        # 95 minutes * 60 = 5700 seconds, borné à 600s
-        result = calculate_optimal_chunk_size(16.0, "large-v3")
-        assert result == 600  # Maximum bound
-
-    def test_unknown_model_uses_default(self):
-        """Test avec modèle inconnu, utilise la valeur par défaut (2.5 GB)."""
-        # 5 GB available, modèle inconnu (2.5 GB default) => 2.5 GB remaining
-        # 2.5 GB * 1024 = 2560 MB / 150 MB per minute = ~17 minutes
-        # 17 minutes * 60 = 1020 seconds, borné à 600s
-        result = calculate_optimal_chunk_size(5.0, "unknown-model")
-        assert result == 600
-
-    def test_chunk_size_rounding(self):
-        """Test que le chunk size est arrondi au multiple de 30s."""
-        # 3 GB available, modèle medium (1.2 GB) => 1.8 GB remaining
-        # 1.8 GB * 1024 = 1843 MB / 150 MB per minute = ~12.3 minutes
-        # 12.3 minutes * 60 = 738 seconds => arrondi à 720s (multiple de 30)
-        result = calculate_optimal_chunk_size(3.0, "medium")
-        assert result % 30 == 0
-        assert 60 <= result <= 600
-
-    def test_different_model_sizes(self):
-        """Test avec différentes tailles de modèle."""
-        # Test avec tiny (0.3 GB)
-        result_tiny = calculate_optimal_chunk_size(4.0, "tiny")
-        assert result_tiny > 0
-
-        # Test avec base (0.5 GB)
-        result_base = calculate_optimal_chunk_size(4.0, "base")
-        assert result_base > 0
-
-        # Test avec small (0.8 GB)
-        result_small = calculate_optimal_chunk_size(4.0, "small")
-        assert result_small > 0
+        assert result == 0.0
 
 
 class TestClearGpuMemory:

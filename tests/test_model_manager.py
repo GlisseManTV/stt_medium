@@ -101,6 +101,58 @@ class TestRegisterEngine:
         manager._cancel_timer()
 
 
+class TestGetOtherModelsVram:
+    """Tests pour get_other_models_vram_gb()."""
+
+    def test_swap_mode_returns_zero(self):
+        """Test qu'en mode swap, la VRAM des autres modèles est 0.0."""
+        manager = ModelManager(keep_both=False)
+
+        # Même si loaded_models contenait quelque chose, le mode swap
+        # n'a qu'un seul modèle chargé : pas de réservation.
+        assert manager.get_other_models_vram_gb(ModelType.STT) == 0.0
+        manager._cancel_timer()
+
+    def test_no_models_loaded_returns_zero(self):
+        """Test qu'aucun modèle chargé retourne 0.0."""
+        manager = ModelManager(keep_both=True)
+
+        assert manager.get_other_models_vram_gb(ModelType.STT) == 0.0
+        manager._cancel_timer()
+
+    def test_keep_both_with_tts_loaded_excluding_stt(self):
+        """Test qu'en keep-both avec TTS chargé, exclure STT réserve ~2.5 Go."""
+        manager = ModelManager(keep_both=True)
+        manager.loaded_models.add(ModelType.TTS)
+
+        reserved = manager.get_other_models_vram_gb(ModelType.STT)
+
+        assert reserved == 2.5  # Estimation XTTS-v2
+        manager._cancel_timer()
+
+    def test_keep_both_with_both_loaded_excluding_stt(self):
+        """Test qu'en keep-both avec les 2 modèles, exclure STT réserve TTS (2.5 Go)."""
+        manager = ModelManager(keep_both=True)
+        manager.loaded_models.add(ModelType.STT)
+        manager.loaded_models.add(ModelType.TTS)
+
+        reserved = manager.get_other_models_vram_gb(ModelType.STT)
+
+        assert reserved == 2.5  # Seul TTS compte (STT exclu)
+        manager._cancel_timer()
+
+    def test_keep_both_excluding_tts_reserves_stt(self):
+        """Test qu'exclure TTS réserve STT (2.3 Go)."""
+        manager = ModelManager(keep_both=True)
+        manager.loaded_models.add(ModelType.STT)
+        manager.loaded_models.add(ModelType.TTS)
+
+        reserved = manager.get_other_models_vram_gb(ModelType.TTS)
+
+        assert reserved == 2.3  # Estimation Whisper large-v3
+        manager._cancel_timer()
+
+
 class TestGetModel:
     """Tests pour get_model()."""
 

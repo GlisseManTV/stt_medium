@@ -454,6 +454,110 @@ class TestAudioChunkerTranscribeChunked:
         assert segments[1].start == 60.0
         assert segments[1].end == 65.0
 
+    @patch("src.stt.core.chunking.get_gpu_vram_gb", return_value=8.0)
+    @patch("src.stt.core.chunking.clear_gpu_memory")
+    @patch("src.stt.core.chunking.os.remove")
+    @patch("src.stt.core.chunking.os.path.exists", return_value=True)
+    @patch("src.stt.core.chunking.AudioChunker.split_audio")
+    def test_transcribe_chunked_with_reserved_vram(
+        self, mock_split, mock_exists, mock_remove, mock_clear_gpu, mock_vram
+    ):
+        """Test que reserved_vram_gb réduit le batch size utilisé."""
+        chunker = AudioChunker(chunk_duration=30, overlap=0)
+
+        mock_service = Mock(spec=TranscriptionService)
+        mock_segment = Mock()
+        mock_segment.start = 0.0
+        mock_segment.end = 5.0
+        mock_info = Mock()
+        mock_info.language = "en"
+        mock_service.transcribe_with_retry.return_value = ([mock_segment], mock_info)
+
+        # Spy sur calculate_batch_size pour vérifier la VRAM effective transmise.
+        with patch.object(
+            chunker.batch_size_manager,
+            "calculate_batch_size",
+            wraps=chunker.batch_size_manager.calculate_batch_size,
+        ) as mock_calc:
+            # 8 GB libres - 2.5 GB réservés (XTTS) => 5.5 GB effective
+            # usable = 5.5 - 1.0 = 4.5 GB => batch = min(4, int(4.5/0.5)) = 4
+            chunker.transcribe_chunked(
+                mock_service,
+                "audio.wav",
+                total_duration=60.0,
+                reserved_vram_gb=2.5,
+            )
+
+        mock_calc.assert_called_once()
+        (effective_vram,), _kwargs = mock_calc.call_args
+        assert abs(effective_vram - 5.5) < 1e-9
+
+    @patch("src.stt.core.chunking.get_gpu_vram_gb", return_value=8.0)
+    @patch("src.stt.core.chunking.clear_gpu_memory")
+    @patch("src.stt.core.chunking.os.remove")
+    @patch("src.stt.core.chunking.os.path.exists", return_value=True)
+    @patch("src.stt.core.chunking.AudioChunker.split_audio")
+    def test_transcribe_chunked_reserved_vram_reduces_batch_size(
+        self, mock_split, mock_exists, mock_remove, mock_clear_gpu, mock_vram
+    ):
+        """Test qu'une forte réservation VRAM réduit le batch size calculé."""
+        chunker = AudioChunker(chunk_duration=30, overlap=0)
+
+        mock_service = Mock(spec=TranscriptionService)
+        mock_segment = Mock()
+        mock_segment.start = 0.0
+        mock_segment.end = 5.0
+        mock_info = Mock()
+        mock_info.language = "en"
+        mock_service.transcribe_with_retry.return_value = ([mock_segment], mock_info)
+
+        with patch.object(
+            chunker.batch_size_manager,
+            "calculate_batch_size",
+            return_value=1,
+        ) as mock_calc:
+            chunker.transcribe_chunked(
+                mock_service,
+                "audio.wav",
+                total_duration=120.0,
+                reserved_vram_gb=8.0,  # réservation supérieure à la VRAM libre
+            )
+
+        # VRAM effective bornée à 0 (jamais négative)
+        (effective_vram,), _kwargs = mock_calc.call_args
+        assert effective_vram == 0.0
+
+    @patch("src.stt.core.chunking.get_gpu_vram_gb", return_value=8.0)
+    @patch("src.stt.core.chunking.clear_gpu_memory")
+    @patch("src.stt.core.chunking.os.remove")
+    @patch("src.stt.core.chunking.os.path.exists", return_value=True)
+    @patch("src.stt.core.chunking.AudioChunker.split_audio")
+    def test_transcribe_chunked_without_reserved_vram_is_backward_compatible(
+        self, mock_split, mock_exists, mock_remove, mock_clear_gpu, mock_vram
+    ):
+        """Test que sans reserved_vram_gb, la VRAM effective = VRAM libre (mode swap)."""
+        chunker = AudioChunker(chunk_duration=60, overlap=0)
+
+        mock_service = Mock(spec=TranscriptionService)
+        mock_segment = Mock()
+        mock_segment.start = 0.0
+        mock_segment.end = 5.0
+        mock_info = Mock()
+        mock_info.language = "en"
+        mock_service.transcribe_with_retry.return_value = ([mock_segment], mock_info)
+
+        with patch.object(
+            chunker.batch_size_manager,
+            "calculate_batch_size",
+            wraps=chunker.batch_size_manager.calculate_batch_size,
+        ) as mock_calc:
+            chunker.transcribe_chunked(
+                mock_service, "audio.wav", total_duration=100.0
+            )
+
+        (effective_vram,), _kwargs = mock_calc.call_args
+        assert effective_vram == 8.0
+
 
 class TestAudioChunkerTranscribeChunksParallel:
     """Tests pour transcribe_chunks_parallel()."""
@@ -481,13 +585,14 @@ class TestAudioChunkerTranscribeChunksParallel:
         chunk = Chunk(index=0, start_time=0.0, duration=60.0, path="chunk_0.wav")
 
         # Tester la transcription parallèle
-        segments, language = chunker.transcribe_chunks_parallel(
+        segments, language, oom_by_chunk = chunker.transcribe_chunks_parallel(
             mock_service, [chunk], max_workers=1
         )
 
         # Vérifier les résultats
         assert len(segments) == 1
         assert language == "en"
+        assert not oom_by_chunk
         mock_service.transcribe_with_retry.assert_called_once()
 
     @patch("src.stt.core.chunking.clear_gpu_memory")
@@ -517,13 +622,14 @@ class TestAudioChunkerTranscribeChunksParallel:
         ]
 
         # Tester la transcription parallèle
-        segments, language = chunker.transcribe_chunks_parallel(
+        segments, language, oom_by_chunk = chunker.transcribe_chunks_parallel(
             mock_service, chunks, max_workers=2
         )
 
         # Vérifier les résultats
         assert len(segments) == 3
         assert language == "fr"
+        assert not oom_by_chunk
         assert mock_service.transcribe_with_retry.call_count == 3
 
     @patch("src.stt.core.chunking.clear_gpu_memory")
@@ -543,13 +649,14 @@ class TestAudioChunkerTranscribeChunksParallel:
         chunk = Chunk(index=0, start_time=0.0, duration=60.0, path="chunk_0.wav")
 
         # Tester la transcription parallèle
-        segments, language = chunker.transcribe_chunks_parallel(
+        segments, language, oom_by_chunk = chunker.transcribe_chunks_parallel(
             mock_service, [chunk], max_workers=1
         )
 
-        # Vérifier que le batch size a été réduit
+        # Vérifier que le batch size a été réduit et que l'OOM est remonté
         assert chunker.batch_size_manager.current_batch_size == 3
         assert len(segments) == 0  # Pas de segments en cas d'erreur
+        assert 0 in oom_by_chunk
 
     @patch("src.stt.core.chunking.clear_gpu_memory")
     @patch("src.stt.core.chunking.os.remove")
@@ -581,7 +688,7 @@ class TestAudioChunkerTranscribeChunksParallel:
         ]
 
         # Tester la transcription parallèle
-        segments, language = chunker.transcribe_chunks_parallel(
+        segments, language, oom_by_chunk = chunker.transcribe_chunks_parallel(
             mock_service, chunks, max_workers=2
         )
 
@@ -589,3 +696,4 @@ class TestAudioChunkerTranscribeChunksParallel:
         assert len(segments) == 1  # Seulement le premier chunk a réussi
         assert language == "en"
         assert chunker.batch_size_manager.current_batch_size == 3  # Batch size réduit après OOM
+        assert 1 in oom_by_chunk  # Le chunk en OOM est remonté

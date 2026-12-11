@@ -1,5 +1,6 @@
 """GPU memory management."""
 
+import logging
 import threading
 import time
 import subprocess
@@ -8,6 +9,8 @@ from datetime import datetime
 from typing import Tuple, Optional
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 def get_process_gpu_memory_mb(pid: int = None) -> float:
@@ -39,84 +42,92 @@ def get_process_gpu_memory_mb(pid: int = None) -> float:
 
 def get_gpu_vram_gb() -> float:
     """
-    Get available GPU VRAM in GB (total minus used by other processes).
+    Get available GPU VRAM in GB, measured at the driver level.
+
+    Uses ``torch.cuda.mem_get_info(0)`` which reports FREE VRAM including all
+    processes (XTTS, Whisper, Ollama, etc.), instead of the PyTorch-only
+    counters (memory_allocated/memory_reserved) which over-estimate the
+    available VRAM when other models are co-loaded (keep-both mode).
+
     Returns 0 if no GPU available.
     """
     if torch.cuda.is_available():
-        # Total VRAM
-        total_vram = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-
-        # Currently allocated VRAM (by this process)
-        allocated = torch.cuda.memory_allocated(0) / (1024**3)
-
-        # Reserved but not allocated (cache)
-        reserved = torch.cuda.memory_reserved(0) / (1024**3)
-
-        # Available = total - (allocated + reserved)
-        # Note: This doesn't account for other processes (Ollama, etc.)
-        # We'll use a conservative estimate: assume 50% of total is available
-        # if we can't detect other processes
-        available = total_vram - allocated - reserved
-
-        # If available is very low, use conservative estimate
-        if available < 1.0:
-            # Assume other processes are using significant VRAM
-            # Use 50% of total as estimate
-            available = total_vram * 0.5
-
-        return available
+        try:
+            free, total = torch.cuda.mem_get_info(0)
+            free_gb = free / (1024**3)
+            total_gb = total / (1024**3)
+            if free_gb < 0.5:
+                logger.warning(
+                    f"[VRAM] VRAM libre très faible: {free_gb:.2f} GB / {total_gb:.2f} GB"
+                )
+            return free_gb
+        except Exception as e:
+            # mem_get_info unavailable (old driver / MPS / error):
+            # fall back to a conservative estimate based on PyTorch counters.
+            logger.warning(f"[VRAM] mem_get_info a échoué: {e} — estimation conservatrice")
+            try:
+                total_vram = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+                allocated = torch.cuda.memory_allocated(0) / (1024**3)
+                reserved = torch.cuda.memory_reserved(0) / (1024**3)
+                available = max(0.0, total_vram - allocated - reserved)
+                return available
+            except Exception:
+                return 0.0
 
     return 0.0
 
 
-def calculate_optimal_chunk_size(available_vram_gb: float, model_size: str) -> int:
+# Motifs d'erreur CUDA indiquant un contexte corrompu après un OOM
+# (le retry sur un contexte déjà endommagé échoue avec "invalid device ordinal").
+_CORRUPTED_CONTEXT_MARKERS = (
+    "invalid device ordinal",
+    "cudaerrorinvaliddevice",
+    "cublas_status_internal_error",
+    "cublas_status_execution_failed",
+    "cublas_status_alloc_failed",
+    "the cuda error",
+    "cuda runtime error",
+    "unspecified launch failure",
+    "an illegal memory access",
+)
+
+
+def is_cuda_context_corrupted(exc: BaseException) -> bool:
+    """Return True if the exception indicates a corrupted CUDA context.
+
+    After a CUDA OOM (or any fatal CUDA error), the CUDA context may be left in
+    a broken state: subsequent GPU calls then fail with errors like
+    ``cudaErrorInvalidDevice: invalid device ordinal`` or CUBLAS failures.
+    ``torch.cuda.empty_cache()`` alone does NOT recover from this — the model
+    must be re-created on a fresh context.
     """
-    Calculate optimal chunk size in seconds based on available VRAM.
+    try:
+        message = str(exc).lower()
+    except Exception:
+        return False
+    return any(marker in message for marker in _CORRUPTED_CONTEXT_MARKERS)
 
-    Args:
-        available_vram_gb: Available GPU VRAM in GB (after subtracting used memory)
-        model_size: Model size name (e.g., 'large-v3', 'medium', 'small')
 
-    Returns:
-        Optimal chunk duration in seconds (bounded between 60s and 600s)
+def is_cuda_oom(exc: BaseException) -> bool:
+    """Return True if the exception is a CUDA out-of-memory error.
+
+    Strict OOM detection (memory-related only), used by the transcription
+    cascade to decide between "retry after cleanup" and "re-create model".
     """
-    # Model memory requirements in GB (idle usage with int8_float16)
-    model_memory_map = {
-        "large-v3": 2.0,  # int8_float16 - ~2 GB idle
-        "large-v2": 1.8,
-        "medium": 1.2,
-        "small": 0.8,
-        "base": 0.5,
-        "tiny": 0.3,
-    }
+    try:
+        import torch as _torch
 
-    # Get model memory, default to 2.5 GB if unknown
-    model_memory = model_memory_map.get(model_size, 2.5)
+        oom_type = getattr(getattr(_torch, "cuda", None), "OutOfMemoryError", None)
+        if oom_type is not None and isinstance(exc, oom_type):
+            return True
+    except Exception:
+        pass
 
-    # Calculate remaining VRAM after model load
-    remaining_vram = available_vram_gb - model_memory
-
-    # If no remaining VRAM, use minimum chunk size
-    if remaining_vram <= 0:
-        print(
-            f"[WARNING] No VRAM available for audio processing "
-            f"(available: {available_vram_gb:.2f} GB, model: {model_memory} GB)"
-        )
-        return 60
-
-    # Approximation: 1 minute of audio ≈ 150 MB VRAM
-    # Convert remaining VRAM to MB and calculate minutes
-    remaining_vram_mb = remaining_vram * 1024
-    estimated_minutes = remaining_vram_mb / 150
-
-    # Convert to seconds and apply bounds
-    chunk_seconds = estimated_minutes * 60
-    chunk_seconds = max(60, min(600, chunk_seconds))
-
-    # Round to nearest 30 seconds
-    chunk_seconds = round(chunk_seconds / 30) * 30
-
-    return int(chunk_seconds)
+    try:
+        message = str(exc).lower()
+    except Exception:
+        return False
+    return "out of memory" in message
 
 
 def clear_gpu_memory() -> None:
@@ -124,6 +135,22 @@ def clear_gpu_memory() -> None:
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
+
+
+def reset_cuda_context() -> None:
+    """Reset GPU memory state after a CUDA error.
+
+    Goes beyond ``clear_gpu_memory()``: resets peak stats and synchronizes.
+    Used by the transcription retry cascade to give the next attempt a clean
+    slate (the corrupted-context recovery itself requires re-creating the
+    model — see ``TranscriptionService``).
+    """
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+        except Exception as e:
+            logger.warning("[CUDA] reset_cuda_context a échoué: %s", e)
 
 
 class GPUMemoryMonitor:

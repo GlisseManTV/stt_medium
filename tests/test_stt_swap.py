@@ -199,7 +199,7 @@ class TestTranscriptionRoutesThroughManager:
         manager = MagicMock()
         captured = {}
 
-        async def fake_process_request(model_type, request_func):
+        async def fake_process_request(model_type, request_func, **kwargs):
             captured["model_type"] = model_type
             fake_engine = MagicMock()
             return await request_func(fake_engine)

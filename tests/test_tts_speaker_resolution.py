@@ -297,7 +297,7 @@ def _make_client(captured_kwargs: dict):
     l'appel synthétiseur."""
     manager = MagicMock()
 
-    async def fake_process_request(model_type, request_func):
+    async def fake_process_request(model_type, request_func, **kwargs):
         fake_model = MagicMock()
 
         async def fake_synthesize(text=None, language=None, speaker_wav=None,

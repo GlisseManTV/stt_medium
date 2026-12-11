@@ -575,6 +575,8 @@ curl -X GET http://localhost:9200/models \
 
 ## Endpoint: `GET /status`
 
+> **OOM eviction**: the response includes `"oom_eviction"` (`true` when the `OOM_EVICTION` safety net is active — default in keep-both mode) and `"evicted_models"`, listing models currently unloaded after a CUDA OOM and waiting to be reloaded. An empty list means both models are back in memory. See [Éviction OOM](DEPLOYMENT.md#évhiction-oom-oom_eviction) for details.
+
 Returns the current system status: the model currently loaded in memory, GPU memory usage, whether a model swap is in progress, and the number of queued requests.
 
 > **Keep-both mode**: when `KEEP_BOTH_MODELS=true`, both models (STT + TTS) are loaded at startup and stay in memory. The response then reports `"keep_both": true` and `"loaded_models": ["stt", "tts"]` — no swap ever occurs (the `SWAP_TIMEOUT_MINUTES` timer is disabled). In the default swap mode, `keep_both` is `false` and `loaded_models` contains at most one model.
@@ -614,7 +616,9 @@ The API uses an API key transmitted via the HTTP header `X-API-Key` (or `Authori
   "is_swapping": false,
   "queue_length": 0,
   "keep_both": false,
-  "loaded_models": ["stt"]
+  "loaded_models": ["stt"],
+  "oom_eviction": false,
+  "evicted_models": []
 }
 ```
 
@@ -700,6 +704,7 @@ On GPUs with enough free VRAM (~4.8 GB for both models + ~1 GB safety margin), b
 - **No swap, no timeout timer**: requests to either endpoint are served immediately.
 - **Automatic fallback**: if free VRAM is insufficient at startup, the server logs a WARN and falls back to the classic single-model swap mode — no crash.
 - `GET /status` and `GET /health` report `keep_both: true` and `loaded_models: ["stt", "tts"]`.
+- **OOM eviction** (`OOM_EVICTION=true`, the default in keep-both mode): if a request raises a CUDA out-of-memory error, the manager unloads the other model, frees the VRAM and retries the request once, then reloads the evicted model if VRAM allows it. `GET /status` exposes `oom_eviction` and `evicted_models`. No effect in swap mode.
 
 ### Swap Behavior Example
 

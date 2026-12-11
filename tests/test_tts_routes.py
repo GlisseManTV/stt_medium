@@ -74,7 +74,7 @@ def mock_model_manager():
     """ModelManager mock avec un synthesize qui retourne un résultat valide."""
     manager = MagicMock()
 
-    async def fake_process_request(model_type, request_func):
+    async def fake_process_request(model_type, request_func, **kwargs):
         # Simule la synthèse : appelle la fonction avec un moteur factice
         fake_model = MagicMock()
 
@@ -232,6 +232,18 @@ class TestSynthesizeEndpoint:
 
         assert response.status_code == 500
         assert "Synthesis failed" in response.json()["detail"]
+
+    def test_synthesize_passes_evict_on_oom(self, client, auth_headers, mock_model_manager):
+        """L'endpoint active l'éviction OOM (evict_on_oom=True)."""
+        response = client.post(
+            "/tts/synthesize",
+            headers=auth_headers,
+            json={"text": "Bonjour le monde.", "language": "fr"},
+        )
+
+        assert response.status_code == 200
+        _, kwargs = mock_model_manager.process_request.await_args
+        assert kwargs.get("evict_on_oom") is True
 
 
 class TestLanguagesEndpoint:

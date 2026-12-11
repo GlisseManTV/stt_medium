@@ -93,6 +93,27 @@ class STTEngineWrapper:
     def model(self):
         return self._model
 
+    def reload_context(self) -> None:
+        """Rebuild the Whisper model after a corrupted CUDA context.
+
+        After a hard CUDA error (OOM), the CUDA context may be left broken —
+        any subsequent GPU call then fails with ``invalid device ordinal``.
+        ``torch.cuda.empty_cache()`` alone does NOT recover: the model must be
+        re-created. This method drops the cached model and rebuilds it (the
+        routes singleton is re-created on the next ``get_model()`` call).
+        """
+        import torch
+
+        self._model = None
+        reset_model()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+        logger.info(
+            "[STT] Contexte Whisper réinitialisé après erreur CUDA — "
+            "le modèle sera rechargé à la demande"
+        )
+
 
 def get_version() -> str:
     """Reads the version from the VERSION file at the root."""
@@ -135,6 +156,7 @@ async def lifespan(app: FastAPI):
         default_model=default_model,
         swap_timeout_minutes=config.swap_timeout_minutes,
         keep_both=config.keep_both_models,
+        oom_eviction=config.oom_eviction,
     )
 
     # Register engines — registration only, NO loading here. Only the default

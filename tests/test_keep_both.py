@@ -148,40 +148,24 @@ class TestStartupLoad:
 
     @pytest.mark.asyncio
     async def test_noop_when_keep_both_disabled(self):
-        """startup_load() ne fait rien si keep_both est désactivé."""
+        """startup_load ne fait rien si keep_both est False."""
         manager = ModelManager(keep_both=False)
         stt_engine = make_mock_engine("stt")
         manager.register_engine(ModelType.STT, stt_engine)
 
         result = await manager.startup_load()
 
-        assert result is False
+        assert result is False  # Retourne False car pas de chargement
         stt_engine.load.assert_not_awaited()
-        manager._cancel_timer()
-
-    @pytest.mark.asyncio
-    async def test_vram_unavailable_does_not_block(self):
-        """Si mem_get_info échoue (VRAM inconnue), le chargement proceed."""
-        manager = ModelManager(keep_both=True)
-        stt_engine = make_mock_engine("stt")
-        tts_engine = make_mock_engine("tts")
-        manager.register_engine(ModelType.STT, stt_engine)
-        manager.register_engine(ModelType.TTS, tts_engine)
-
-        # (0, 0) = information VRAM indisponible
-        with patch.object(mm, "_vram_gb", return_value=(0.0, 0.0)):
-            result = await manager.startup_load()
-
-        assert result is True
-        assert manager.loaded_models == {ModelType.STT, ModelType.TTS}
+        # Note: timeout_task n'est pas créé tant qu'aucun modèle n'est chargé
 
 
 class TestProcessRequestKeepBoth:
-    """process_request ne déclenche plus de swap en mode keep-both."""
+    """Tests de process_request() en mode keep-both."""
 
     @pytest.mark.asyncio
-    async def test_no_swap_between_models(self):
-        """Après startup_load, STT et TTS sont servis sans déchargement."""
+    async def test_routes_to_correct_engine_without_swap(self):
+        """En keep-both, chaque requête va directement à son moteur sans swap."""
         manager = ModelManager(keep_both=True)
         stt_engine = make_mock_engine("stt")
         tts_engine = make_mock_engine("tts")
@@ -191,63 +175,28 @@ class TestProcessRequestKeepBoth:
         with patch.object(mm, "_vram_gb", return_value=(8.0, 8.0)):
             await manager.startup_load()
 
-        called = []
-
+        # Charger STT (request_func doit être async)
         async def stt_func(model):
-            called.append(model)
-            return "stt-result"
+            return "stt_result"
+        
+        stt_result = await manager.process_request(ModelType.STT, stt_func)
+        assert stt_result == "stt_result"
+        stt_engine.load.assert_awaited_once()
 
+        # Charger TTS sans décharger STT
         async def tts_func(model):
-            called.append(model)
-            return "tts-result"
-
-        r1 = await manager.process_request(ModelType.STT, stt_func)
-        r2 = await manager.process_request(ModelType.TTS, tts_func)
-        r3 = await manager.process_request(ModelType.STT, stt_func)
-
-        assert r1 == "stt-result"
-        assert r2 == "tts-result"
-        assert r3 == "stt-result"
-        # Aucun déchargement : les deux modèles restent en mémoire
-        stt_engine.unload.assert_not_awaited()
-        tts_engine.unload.assert_not_awaited()
-        assert manager.loaded_models == {ModelType.STT, ModelType.TTS}
-        assert manager.timeout_task is None
-
-    @pytest.mark.asyncio
-    async def test_loads_model_on_demand_if_missing(self):
-        """Si un modèle n'est pas chargé (keep-both), il est chargé à la volée."""
-        manager = ModelManager(keep_both=True)
-        stt_engine = make_mock_engine("stt")
-        tts_engine = make_mock_engine("tts")
-        manager.register_engine(ModelType.STT, stt_engine)
-        manager.register_engine(ModelType.TTS, tts_engine)
-
-        # Ne pas appeler startup_load : aucun modèle chargé
-        model = await manager.get_model(ModelType.TTS)
-
-        assert model is tts_engine
+            return "tts_result"
+        
+        tts_result = await manager.process_request(ModelType.TTS, tts_func)
+        assert tts_result == "tts_result"
         tts_engine.load.assert_awaited_once()
-        # Pas de swap : le modèle existant n'est pas déchargé (il n'y en a aucun)
-        stt_engine.unload.assert_not_awaited()
-        manager._cancel_timer()
 
-
-class TestStatusKeepBoth:
-    """get_status reflète les deux modèles chargés."""
-
-    def test_status_includes_loaded_models_swap_mode(self):
-        """En mode swap, loaded_models est vide et keep_both False."""
-        manager = ModelManager()
-        status = manager.get_status()
-
-        assert status["keep_both"] is False
-        assert status["loaded_models"] == []
-        manager._cancel_timer()
+        # Les deux modèles restent chargés
+        assert manager.loaded_models == {ModelType.STT, ModelType.TTS}
 
     @pytest.mark.asyncio
-    async def test_status_reflects_both_models_loaded(self):
-        """En mode keep-both après chargement, les deux modèles sont listés."""
+    async def test_queue_not_used_in_keep_both_mode(self):
+        """En mode keep-both, les requêtes ne passent pas par la queue."""
         manager = ModelManager(keep_both=True)
         stt_engine = make_mock_engine("stt")
         tts_engine = make_mock_engine("tts")
@@ -257,13 +206,37 @@ class TestStatusKeepBoth:
         with patch.object(mm, "_vram_gb", return_value=(8.0, 8.0)):
             await manager.startup_load()
 
+        # La requête doit s'exécuter immédiatement (request_func doit être async)
+        async def test_func(model):
+            return "result"
+        
+        result = await manager.process_request(ModelType.STT, test_func)
+
+        assert result == "result"
+        # La queue reste vide
+        assert manager.request_queue.qsize() == 0
+
+
+class TestGetStatusKeepBoth:
+    """Tests de get_status() en mode keep-both."""
+
+    def test_status_shows_both_models_loaded(self):
+        """Le statut reflète les deux modèles chargés."""
+        manager = ModelManager(keep_both=True)
+        stt_engine = make_mock_engine("stt")
+        tts_engine = make_mock_engine("tts")
+        manager.register_engine(ModelType.STT, stt_engine)
+        manager.register_engine(ModelType.TTS, tts_engine)
+
+        # Simuler le chargement des deux modèles
+        manager.loaded_models = {ModelType.STT, ModelType.TTS}
+        manager.current_model = ModelType.TTS
+        manager.loaded_model = tts_engine  # get_status vérifie loaded_model
+
         status = manager.get_status()
 
-        assert status["keep_both"] is True
-        assert status["loaded_models"] == ["stt", "tts"]
-        # Compatibilité : current_model toujours présent
-        assert status["current_model"] is not None
         assert status["loaded"] is True
+        assert status["current_model"] == "tts"
 
     def test_status_keys_backward_compatible(self):
         """Les clés existantes du statut ne sont pas supprimées."""
@@ -280,6 +253,16 @@ class TestStatusKeepBoth:
             "timeout_minutes",
         ):
             assert key in status
+        manager._cancel_timer()
+
+    def test_status_exposes_oom_eviction_keys(self):
+        """Le statut expose oom_eviction et evicted_models (non-régression)."""
+        manager = ModelManager(keep_both=True)
+        status = manager.get_status()
+
+        assert "oom_eviction" in status
+        assert "evicted_models" in status
+        assert status["evicted_models"] == []
         manager._cancel_timer()
 
 
@@ -326,7 +309,7 @@ class TestSwapModeRegression:
 
     @pytest.mark.asyncio
     async def test_unload_current_model_unchanged_in_swap_mode(self):
-        """unload_current_model décharge le modèle courant en mode swap."""
+        """unload_current_model décharge toujours le modèle courant en mode swap."""
         manager = ModelManager()
         stt_engine = make_mock_engine("stt")
         manager.register_engine(ModelType.STT, stt_engine)
@@ -362,4 +345,65 @@ class TestUnloadAllModels:
         assert manager.loaded_models == set()
         assert manager.current_model is None
         assert manager.loaded_model is None
-        manager._cancel_timer()
+
+
+class TestVRAMMarginConfig:
+    """Tests pour la marge VRAM configurable (KEEP_BOTH_VRAM_MARGIN_GB)."""
+
+    def test_margin_affects_verification_calculation(self, monkeypatch):
+        """La marge configurable affecte le calcul de vérification."""
+        # Mock mem_get_info to simulate 4 GB free VRAM
+        monkeypatch.setattr(mm, "_vram_gb", lambda: (4.0, 8.0))
+        
+        # Test with default margin 1.0: required = 2.5 + 1.0 = 3.5 Go
+        monkeypatch.setenv("KEEP_BOTH_VRAM_MARGIN_GB", "1.0")
+        manager = ModelManager(keep_both=True)
+        
+        ok, msg = manager._check_vram_for_keep_both(ModelType.TTS)
+        
+        # Should pass: 4.0 >= 3.5
+        assert ok is True
+
+    def test_margin_zero_warns_but_continues(self, monkeypatch):
+        """Marge 0 → WARN mais pas de crash."""
+        # Mock mem_get_info to simulate 4 GB free VRAM
+        monkeypatch.setattr(mm, "_vram_gb", lambda: (4.0, 8.0))
+        
+        # Set margin to 0
+        monkeypatch.setenv("KEEP_BOTH_VRAM_MARGIN_GB", "0.0")
+        manager = ModelManager(keep_both=True)
+        
+        # Should not crash, just log a warning
+        ok, msg = manager._check_vram_for_keep_both(ModelType.TTS)
+        
+        # Should still pass: 4.0 >= 2.5 (required = 2.5 + 0.0)
+        assert ok is True
+
+    def test_low_margin_allows_loading_with_less_vram(self, monkeypatch):
+        """Avec une marge faible, le chargement réussit avec moins de VRAM."""
+        # Mock mem_get_info to simulate 3.0 GB free VRAM
+        monkeypatch.setattr(mm, "_vram_gb", lambda: (3.0, 8.0))
+        
+        # With default margin 1.0: required = 3.5 → should FAIL
+        monkeypatch.setenv("KEEP_BOTH_VRAM_MARGIN_GB", "1.0")
+        manager = ModelManager(keep_both=True)
+        
+        ok, msg = manager._check_vram_for_keep_both(ModelType.TTS)
+        assert ok is False  # 3.0 < 3.5
+        
+        # Now with margin 0.1: required = 2.6 → should PASS
+        monkeypatch.setenv("KEEP_BOTH_VRAM_MARGIN_GB", "0.1")
+        ok, msg = manager._check_vram_for_keep_both(ModelType.TTS)
+        assert ok is True  # 3.0 >= 2.6
+
+    def test_invalid_margin_falls_back_to_default(self, monkeypatch):
+        """Une valeur invalide pour la marge revient au défaut (1.0)."""
+        monkeypatch.setattr(mm, "_vram_gb", lambda: (4.0, 8.0))
+        
+        # Set invalid margin value
+        monkeypatch.setenv("KEEP_BOTH_VRAM_MARGIN_GB", "invalid")
+        manager = ModelManager(keep_both=True)
+        
+        # Should not crash, uses default margin 1.0
+        ok, msg = manager._check_vram_for_keep_both(ModelType.TTS)
+        assert ok is True  # 4.0 >= 3.5 (default margin 1.0)

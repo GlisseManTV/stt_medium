@@ -195,8 +195,43 @@ To eliminate swap latency between STT and TTS, both models can be kept loaded in
 
 **Recommended margins**: keep at least ~1 GB of free VRAM on top of the models (~5.8 GB free at startup) to account for other GPU processes (e.g. Ollama), CUDA context overhead and peak usage during inference.
 
+The verification formula is: `required = estimate_TTS (2.5 Go) + margin` where margin defaults to 1.0 Go (configurable via `KEEP_BOTH_VRAM_MARGIN_GB`).
+
 - On an 8 GB GPU with ~4.3 GB free at startup (other processes running), `KEEP_BOTH_MODELS=true` is **too tight** — prefer the default swap mode (`KEEP_BOTH_MODELS=false`).
 - If enabled anyway and free VRAM is insufficient at startup, the server logs a WARN and automatically falls back to the classic single-model swap mode (no crash). Check with `nvidia-smi` before enabling.
+- To test on a shared GPU (e.g. Ollama occupying ~3 GB), you can reduce the safety margin: `KEEP_BOTH_VRAM_MARGIN_GB=0.3` or `0.1`. This allows loading both models even with less free VRAM, but **increases the risk of OOM**. Use this only for testing if you understand the risks.
+
+### Éviction OOM (`OOM_EVICTION`)
+
+Le keep-both réduit la latence mais rapproche les deux modèles de la limite de VRAM : un très gros fichier STT peut déclencher un `CUDA out of memory` **même après** que le chunking a réduit le batch et la taille des chunks. Plutôt que d'estimer la VRAM à l'avance, le `ModelManager` peut **réagir à l'OOM réel**.
+
+Comportement (activé par défaut en mode keep-both) :
+
+1. La requête s'exécute normalement (chunking dynamique inclus).
+2. Si elle lève un OOM CUDA (`torch.cuda.OutOfMemoryError` ou `RuntimeError` contenant `out of memory`) :
+   - l'**autre** modèle est déchargé (`unload()` + `empty_cache()` + `synchronize()`),
+   - la requête est **réexécutée une seule fois**.
+3. Une fois la requête terminée (succès ou échec final), le modèle évicté est **rechargé** si la VRAM libre le permet (`estimate + KEEP_BOTH_VRAM_MARGIN_GB`). Sinon il reste déchargé et sera rechargé à la demande lors de la prochaine requête.
+
+Logs typiques :
+
+```
+[MANAGER] OOM détecté sur stt — déchargement de tts (libre avant: 0.30 Go)
+[MANAGER] tts déchargé — VRAM libre: 2.80 Go — retry stt
+[MANAGER] Requête stt réussie après éviction
+[MANAGER] tts rechargé après requête (libre: 2.50 Go)
+```
+
+Points importants :
+
+- **Une seule retry.** Un second OOM est propagé : la requête échoue (HTTP 500), sans boucle infinie.
+- Les erreurs qui ne sont pas des OOM (audio invalide, modèle corrompu…) sont propagées immédiatement, sans éviction ni retry.
+- **Aucun effet en mode swap** (`KEEP_BOTH_MODELS=false`) : un seul modèle est chargé, il n'y a rien à évicté.
+- L'éviction et le rechargement sont best-effort : un échec de `unload()` ou de `load()` est loggué en WARN et n'empêche pas la réponse.
+- Pour désactiver : `OOM_EVICTION=false` (retour au comportement strict « OOM = erreur »).
+- `GET /status` expose `oom_eviction` et `evicted_models` pour surveiller l'état.
+
+Si des OOM surviennent régulièrement malgré l'éviction, réduisez `CHUNK_DURATION` ou passez `COMPUTE_TYPE=int8` : l'éviction est un filet de sécurité, pas un substitut à un budget VRAM correctement dimensionné.
 
 ### Security
 
@@ -289,6 +324,10 @@ The voice is immediately listed by `GET /tts/voices` and used for all synthesis 
 - Reduce `CHUNK_DURATION` (e.g.: `180` or `120`).
 - Use `COMPUTE_TYPE=int8` instead of `float16`.
 - Verify that `FALLBACK_TO_CPU=true` is enabled.
+- In keep-both mode, check that OOM eviction is enabled (`OOM_EVICTION=true`, the default) — see [Éviction OOM](#évhiction-oom-oom_eviction). The logs show whether the other model was evicted and reloaded.
+- Check `GET /status`: a non-empty `evicted_models` means a model could not be reloaded (insufficient VRAM).
+- In keep-both mode, check that OOM eviction is enabled (`OOM_EVICTION=true`, default) — see [Éviction OOM](#évhiction-oom-oom_eviction). The logs show whether the other model was evicted and reloaded.
+- Check `GET /status`: `evicted_models` non vide indique un modèle qui n'a pas pu être rechargé (VRAM insuffisante).
 
 ### The server does not respond
 

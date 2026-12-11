@@ -27,6 +27,13 @@ class STTConfig:
     # true = charge STT+TTS simultanément (nécessite ~5 Go VRAM libre),
     # false = swap dynamique (un seul modèle chargé à la fois)
     keep_both_models: bool = os.getenv("KEEP_BOTH_MODELS", "false").strip().lower() == "true"
+    # Marge VRAM (Go) devant rester libre après le chargement des deux modèles.
+    # Défaut sûr : 1.0. Réduire pour tester (ex. 0.3 ou 0.1), mais risque d'OOM.
+    keep_both_vram_margin_gb: float = float(os.getenv("KEEP_BOTH_VRAM_MARGIN_GB", "1.0"))
+    # Éviction OOM : si une requête oom malgré le chunking, décharger l'autre
+    # modèle pour libérer la VRAM puis réessayer la requête une seule fois.
+    # Activé par défaut, sans effet en mode swap (un seul modèle chargé).
+    oom_eviction: bool = os.getenv("OOM_EVICTION", "true").strip().lower() == "true"
     
     # TTS settings
     tts_model: str = os.getenv("TTS_MODEL", "tts_models/multilingual/multi-dataset/xtts_v2")

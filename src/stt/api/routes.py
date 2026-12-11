@@ -257,12 +257,77 @@ def get_model() -> WhisperModel:
     return _model
 
 
-def get_transcription_service() -> TranscriptionService:
-    """Return the cached TranscriptionService, creating it on first use."""
+def get_transcription_service(chunk_size_manager=None) -> TranscriptionService:
+    """Return the cached TranscriptionService, creating it on first use.
+
+    Args:
+        chunk_size_manager: optional ChunkSizeManager shared with the
+            AudioChunker so OOM chunk-size reduction is wired to the service
+            retry loop (previously always None — dead code path).
+    """
     global _service
     if _service is None:
-        _service = TranscriptionService(get_model())
+        _service = TranscriptionService(get_model(), chunk_size_manager=chunk_size_manager)
     return _service
+
+
+def make_evict_callback(model_manager, loop):
+    """Return an ASYNCHRONOUS OOM eviction callback for the chunker cascade.
+
+    The chunker runs in worker threads (ThreadPoolExecutor); the callback is
+    invoked from those threads. It must therefore be safe to call from a
+    non-async context.
+
+    IMPORTANT: This callback is NON-BLOCKING. It schedules the eviction on the
+    event loop but does NOT wait for the result. Waiting (future.result()) would
+    cause a deadlock because the event loop is blocked waiting for the chunker
+    to complete.
+
+    The ModelManager._run_with_oom_eviction already handles eviction correctly
+    at the request level (with proper retry). This callback is a fallback for
+    chunk-level OOM that occurs during parallel transcription.
+
+    Args:
+        model_manager: the active ModelManager (from app.state)
+        loop: the running event loop (captured in the request coroutine)
+
+    Returns None when the eviction is not applicable (swap mode, eviction
+    disabled, or no ModelManager): the chunker then skips the eviction step.
+    """
+    from src.core.model_manager import ModelType
+
+    if model_manager is None:
+        return None
+    if not model_manager.oom_eviction or not model_manager.keep_both:
+        return None
+    if loop is None or not loop.is_running():
+        # Event loop unknown/not running (e.g. unit tests): fall back to a
+        # no-op so the cascade is never blocked.
+        return None
+
+    def evict_other_model() -> None:
+        """Schedule eviction of the co-loaded model (non-blocking, fire-and-forget).
+        
+        This callback is invoked from worker threads (ThreadPoolExecutor).
+        It schedules the eviction on the event loop WITHOUT waiting for the
+        result, to avoid deadlock.
+        
+        The ModelManager will handle the retry at the request level via
+        _run_with_oom_eviction if the OOM persists.
+        """
+        other = ModelType.TTS if model_manager.current_model == ModelType.STT else ModelType.STT
+        _logger.warning(
+            "[EVICT] OOM détecté au niveau chunk — éviction asynchrone du modèle %s "
+            "(non-bloquant, le ModelManager gérera le retry)",
+            other.value,
+        )
+        # Schedule eviction on the event loop (fire-and-forget)
+        # Do NOT wait for the result to avoid deadlock
+        asyncio.run_coroutine_threadsafe(
+            model_manager._evict_model(other), loop
+        )
+
+    return evict_other_model
 
 
 def reset_model() -> None:
@@ -383,6 +448,12 @@ async def transcribe(
         gpu_monitor = GPUMemoryMonitor()
         chunker = AudioChunker()
 
+        # Callback d'éviction OOM pour la cascade chunk-level (mode keep-both
+        # uniquement ; None en mode swap ou si l'éviction est désactivée).
+        # Capturé dans la coroutine : la boucle d'événements courante est
+        # celle qui exécutera le callback depuis les threads du chunker.
+        evict_callback = make_evict_callback(model_manager, asyncio.get_running_loop())
+
         try:
             start_time = perf_counter()
 
@@ -399,7 +470,12 @@ async def transcribe(
             # dynamic VRAM chunking keeps running exactly as before, inside the
             # callback passed to process_request.
             async def _transcribe_with_model(engine):
-                service = get_transcription_service()
+                # Le service partage le chunk_size_manager du chunker : la
+                # réduction de chunk size en cas d'OOM est désormais câblée
+                # (auparavant toujours None — chemin de code mort).
+                service = get_transcription_service(
+                    chunk_size_manager=chunker.chunk_size_manager
+                )
 
                 # Determine if chunking is needed
                 if duration > config.chunk_duration:
@@ -407,13 +483,27 @@ async def transcribe(
                         f"[INFO] Audio exceeds {config.chunk_duration}s, "
                         "using chunked transcription"
                     )
-                    return chunker.transcribe_chunked(service, filename, duration, options=stt_options)
+                    # Réserver la VRAM des autres modèles chargés (mode keep-both,
+                    # ex. XTTS) — 0.0 en mode swap ou si le manager est absent.
+                    reserved_vram = 0.0
+                    if model_manager is not None:
+                        reserved_vram = model_manager.get_other_models_vram_gb(ModelType.STT)
+                    return chunker.transcribe_chunked(
+                        service,
+                        filename,
+                        duration,
+                        options=stt_options,
+                        reserved_vram_gb=reserved_vram,
+                        evict_callback=evict_callback,
+                    )
 
                 print("[INFO] Audio within limits, using direct transcription")
                 return service.transcribe(filename, **stt_options)
 
+            # evict_on_oom: si un OOM survient malgré le chunking, le ModelManager
+            # décharge l'autre modèle (ex. XTTS) puis réessaie la requête une fois.
             segments, info = await model_manager.process_request(
-                ModelType.STT, _transcribe_with_model
+                ModelType.STT, _transcribe_with_model, evict_on_oom=True
             )
 
             # Build text from segments
@@ -620,6 +710,10 @@ async def translate(
         gpu_monitor = GPUMemoryMonitor()
         chunker = AudioChunker()
 
+        # Callback d'éviction OOM pour la cascade chunk-level (mode keep-both
+        # uniquement ; None en mode swap ou si l'éviction est désactivée).
+        evict_callback = make_evict_callback(model_manager, asyncio.get_running_loop())
+
         try:
             start_time = perf_counter()
             gpu_monitor.start()
@@ -628,7 +722,11 @@ async def translate(
             print(f"[STT] Audio duration: {duration:.2f} seconds")
 
             async def _translate_with_model(engine):
-                service = get_transcription_service()
+                # Le service partage le chunk_size_manager du chunker (cascade
+                # de réduction de chunk size câblée).
+                service = get_transcription_service(
+                    chunk_size_manager=chunker.chunk_size_manager
+                )
 
                 # Determine if chunking is needed
                 if duration > config.chunk_duration:
@@ -636,6 +734,11 @@ async def translate(
                         f"[STT] Audio exceeds {config.chunk_duration}s, "
                         "using chunked translation"
                     )
+                    # Réserver la VRAM des autres modèles chargés (mode keep-both,
+                    # ex. XTTS) — 0.0 en mode swap ou si le manager est absent.
+                    reserved_vram = 0.0
+                    if model_manager is not None:
+                        reserved_vram = model_manager.get_other_models_vram_gb(ModelType.STT)
                     return chunker.transcribe_chunked(
                         service,
                         filename,
@@ -645,13 +748,15 @@ async def translate(
                             "temperature": temperature,
                             "prompt": prompt or None,
                         },
+                        reserved_vram_gb=reserved_vram,
+                        evict_callback=evict_callback,
                     )
 
                 print("[STT] Audio within limits, using direct translation")
                 return service.transcribe(filename, task="translate", temperature=temperature, prompt=prompt or None)
 
             segments, info = await model_manager.process_request(
-                ModelType.STT, _translate_with_model
+                ModelType.STT, _translate_with_model, evict_on_oom=True
             )
 
             text = "".join([segment.text for segment in segments])
@@ -801,7 +906,9 @@ async def tts_synthesize(request: Request, tts_request: TTSSynthesizeRequest):
         )
 
     try:
-        result = await model_manager.process_request(ModelType.TTS, _synthesize)
+        result = await model_manager.process_request(
+            ModelType.TTS, _synthesize, evict_on_oom=True
+        )
         return TTSSynthesizeResponse(
             audio_path=result["audio_path"],
             duration=result["duration"],
@@ -945,7 +1052,9 @@ async def openai_audio_speech(request: Request, speech_request: OpenAISpeechRequ
         )
 
     try:
-        result = await model_manager.process_request(ModelType.TTS, _synthesize)
+        result = await model_manager.process_request(
+            ModelType.TTS, _synthesize, evict_on_oom=True
+        )
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1197,6 +1306,9 @@ async def system_status(request: Request):
         queue_length=status_dict["queue_length"],
         keep_both=status_dict.get("keep_both", False),
         loaded_models=loaded_models,
+        # Éviction OOM : activation + modèles en attente de rechargement
+        oom_eviction=status_dict.get("oom_eviction", False),
+        evicted_models=status_dict.get("evicted_models") or [],
     )
 
 
@@ -1313,5 +1425,7 @@ async def health_check(request: Request):
         "queue_length": status_dict.get("queue_length", 0),
         "keep_both": status_dict.get("keep_both", False),
         "loaded_models": status_dict.get("loaded_models", []),
+        "oom_eviction": status_dict.get("oom_eviction", False),
+        "evicted_models": status_dict.get("evicted_models") or [],
     }
 

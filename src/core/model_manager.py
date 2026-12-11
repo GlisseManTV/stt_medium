@@ -33,6 +33,54 @@ class ModelType(Enum):
     TTS = "tts"
 
 
+# Estimation de la VRAM occupée par chaque modèle (Go), utilisée pour réserver
+# la part des autres modèles lors du calcul de chunking/batch.
+MODEL_VRAM_ESTIMATE_GB = {
+    ModelType.STT: 2.3,
+    ModelType.TTS: 2.5,
+}
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    """Return True if the exception is a CUDA out-of-memory error.
+
+    Handles every shape a CUDA OOM can take:
+    - ``torch.cuda.OutOfMemoryError`` (torch >= 1.13)
+    - ``RuntimeError`` whose message mentions "out of memory" / "CUDA out of memory"
+    - OOM raised while loading a model and wrapped in another exception type
+      (chained exceptions are inspected too)
+
+    Never raises: an inspection failure must not mask the original error.
+    """
+    try:
+        import torch
+
+        oom_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+        if oom_type is not None and isinstance(exc, oom_type):
+            return True
+    except Exception:
+        pass
+
+    seen = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, RuntimeError):
+            message = str(current).lower()
+            if "out of memory" in message:
+                return True
+            if "cuda" in message and ("oom" in message or "alloc" in message):
+                return True
+        current = current.__cause__ or current.__context__
+
+    return False
+
+
+def _other_model(model_type: ModelType) -> ModelType:
+    """Return the other model type (STT <-> TTS)."""
+    return ModelType.TTS if model_type == ModelType.STT else ModelType.STT
+
+
 class ModelManager:
     """Manages dynamic loading/unloading of STT and TTS models.
 
@@ -54,6 +102,7 @@ class ModelManager:
         default_model: ModelType = ModelType.STT,
         swap_timeout_minutes: int = 30,
         keep_both: Optional[bool] = None,
+        oom_eviction: Optional[bool] = None,
     ):
         """Initialize the model manager.
 
@@ -62,12 +111,22 @@ class ModelManager:
             swap_timeout_minutes: Minutes of inactivity before auto-swap to default
             keep_both: If True, keep both models loaded (no swap). Defaults to
                 the KEEP_BOTH_MODELS environment variable (false if unset).
+            oom_eviction: If True, on a real CUDA OOM the OTHER model is
+                unloaded to free VRAM and the request is retried once. Defaults
+                to the OOM_EVICTION environment variable, itself defaulting to
+                True in keep-both mode and False in swap mode.
         """
         if keep_both is None:
             keep_both = os.getenv("KEEP_BOTH_MODELS", "false").strip().lower() == "true"
         self.default_model = default_model
         self.swap_timeout_minutes = swap_timeout_minutes
         self.keep_both = keep_both
+
+        if oom_eviction is None:
+            oom_eviction = os.getenv("OOM_EVICTION", "true" if keep_both else "false").strip().lower() == "true"
+        self.oom_eviction = oom_eviction
+        # Modèles déchargés par éviction OOM (à recharger si la VRAM le permet)
+        self.evicted_models: list = []
         
         # Engine registry
         self.engines = {}
@@ -99,6 +158,11 @@ class ModelManager:
                 default_model.value,
                 swap_timeout_minutes,
             )
+        if self.oom_eviction:
+            logger.info(
+                "[MANAGER] Éviction OOM activée — en cas d'OOM, l'autre modèle est "
+                "déchargé puis la requête est réessayée une fois"
+            )
 
     def register_engine(self, model_type: ModelType, engine: Any):
         """Register an engine (STT or TTS) for a model type.
@@ -113,6 +177,37 @@ class ModelManager:
     def _get_engine(self, model_type: ModelType):
         """Return the engine instance for a model type, or None."""
         return self.engines.get(model_type)
+
+    def get_other_models_vram_gb(self, exclude: ModelType) -> float:
+        """Return the estimated VRAM (GB) of OTHER loaded models.
+
+        Used to reserve VRAM for co-loaded models (keep-both mode, e.g. XTTS)
+        when computing the chunking/batch size.
+
+        Args:
+            exclude: Model type to exclude from the estimate (the one about to
+                be used).
+
+        Returns:
+            Estimated VRAM in GB of the other loaded models. Returns 0.0 in
+            swap mode (only one model loaded) or when no other model is loaded.
+        """
+        if not self.keep_both:
+            # Swap mode: only one model is loaded at a time — no reservation.
+            return 0.0
+
+        total = 0.0
+        for model_type in self.loaded_models:
+            if model_type != exclude:
+                total += MODEL_VRAM_ESTIMATE_GB.get(model_type, 0.0)
+
+        if total > 0:
+            logger.debug(
+                "[MANAGER] VRAM réservée (autres modèles): %.2f Go (exclu: %s)",
+                total,
+                exclude.value,
+            )
+        return total
 
     async def startup_load(self) -> bool:
         """Load models at startup, honoring the keep-both mode.
@@ -187,13 +282,27 @@ class ModelManager:
     def _check_vram_for_keep_both(self, model_type: ModelType) -> tuple:
         """Check that enough free VRAM remains for keep-both mode.
 
-        Estimation: free VRAM must cover KEEP_BOTH_REQUIRED_VRAM_GB minus
-        KEEP_BOTH_VRAM_MARGIN_GB. If VRAM info is unavailable, the check is
-        skipped (returns True) — never crash on missing telemetry.
+        Formula: free VRAM must cover MODEL_VRAM_ESTIMATE_GB[TTS] + margin,
+        where margin is configurable via KEEP_BOTH_VRAM_MARGIN_GB (default 1.0).
+        
+        With margin=1.0: required = 2.5 + 1.0 = 3.5 Go
+        With margin=0.5: required = 2.5 + 0.5 = 3.0 Go
+        With margin=0.1: required = 2.5 + 0.1 = 2.6 Go
+        
+        If VRAM info is unavailable, the check is skipped (returns True) —
+        never crash on missing telemetry.
 
         Returns:
             (ok, message)
         """
+        import os
+        
+        # Get configurable margin from environment
+        try:
+            margin = float(os.getenv("KEEP_BOTH_VRAM_MARGIN_GB", "1.0"))
+        except ValueError:
+            margin = 1.0  # Fallback to default
+        
         free_gb, total_gb = _vram_gb()
         if total_gb <= 0:
             # VRAM info unavailable (no CUDA / torch error): don't block.
@@ -204,14 +313,21 @@ class ModelManager:
             )
             return True, "VRAM indisponible"
 
-        required = max(KEEP_BOTH_REQUIRED_VRAM_GB - KEEP_BOTH_VRAM_MARGIN_GB, 0.0)
-        # Marge à préserver : GPU free - 1 Go
-        if free_gb - KEEP_BOTH_VRAM_MARGIN_GB < required:
-            return False, (
-                f"Vérification VRAM pour {model_type.value}: libre={free_gb:.1f} Go, "
-                f"estimation requise={KEEP_BOTH_REQUIRED_VRAM_GB:.1f} Go → INSUFFISANT"
+        # New formula: required = TTS model estimate + configurable margin
+        required = MODEL_VRAM_ESTIMATE_GB[ModelType.TTS] + margin
+        
+        if margin <= 0:
+            logger.warning(
+                "[MANAGER] Marge VRAM nulle ou négative (%.1f Go) — risque d'OOM élevé!",
+                margin,
             )
-        return True, f"Vérification VRAM pour {model_type.value}: libre={free_gb:.1f} Go → OK"
+
+        if free_gb < required:
+            return False, (
+                f"Vérification VRAM pour {model_type.value}: libre={free_gb:.2f} Go, "
+                f"estimation requise={required:.2f} Go (marge={margin:.1f} Go) → INSUFFISANT"
+            )
+        return True, f"Vérification VRAM pour {model_type.value}: libre={free_gb:.2f} Go, estimation requise={required:.2f} Go (marge={margin:.1f} Go) → OK"
 
     async def unload_all_models(self):
         """Unload every model loaded in keep-both mode."""
@@ -417,19 +533,174 @@ class ModelManager:
             )
             raise
 
-    async def process_request(self, model_type: ModelType, request_func: Callable):
-        """Process a request with queue management and automatic swap.
+    def _eviction_enabled(self, evict_on_oom: bool) -> bool:
+        """Return whether OOM eviction applies to this request.
+
+        Eviction only makes sense when more than one model is loaded (keep-both
+        mode). It can be forced on/off per call and globally via OOM_EVICTION.
+        """
+        if not evict_on_oom:
+            return False
+        return self.oom_eviction and self.keep_both and len(self.loaded_models) > 1
+
+    async def _evict_model(self, model_type: ModelType) -> float:
+        """Unload a model and free the GPU cache. Returns free VRAM (GB)."""
+        engine = self._get_engine(model_type)
+        if engine is not None and hasattr(engine, "unload"):
+            try:
+                await engine.unload()
+            except Exception as e:
+                logger.warning(
+                    "[MANAGER] Échec du déchargement %s pendant l'éviction OOM: %s",
+                    model_type.value,
+                    e,
+                )
+
+        self.loaded_models.discard(model_type)
+        if self.current_model == model_type:
+            self.current_model = None
+            self.loaded_model = None
+
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.synchronize()
+        except Exception as e:
+            logger.warning("[MANAGER] Échec du nettoyage GPU: %s", e)
+
+        return _vram_gb()[0]
+
+    async def _reload_evicted_model(self, model_type: ModelType):
+        """Try to reload a model evicted by OOM eviction, if VRAM allows it.
+
+        Best-effort: any failure is logged and ignored — the model stays
+        unloaded and will be reloaded on demand by the next request/swap.
+        """
+        engine = self._get_engine(model_type)
+        if engine is None:
+            return
+
+        try:
+            margin = float(os.getenv("KEEP_BOTH_VRAM_MARGIN_GB", "1.0"))
+        except ValueError:
+            margin = 1.0
+
+        required = MODEL_VRAM_ESTIMATE_GB.get(model_type, 0.0) + margin
+        free_gb, total_gb = _vram_gb()
+        if total_gb > 0 and free_gb < required:
+            logger.warning(
+                "[MANAGER] %s non rechargé (VRAM insuffisante: libre=%.2f Go, "
+                "requis=%.2f Go) — sera chargé à la demande",
+                model_type.value,
+                free_gb,
+                required,
+            )
+            return
+
+        try:
+            await self.load_model(model_type)
+            self.loaded_models.add(model_type)
+            if model_type in self.evicted_models:
+                self.evicted_models.remove(model_type)
+            free_gb_after, _ = _vram_gb()
+            logger.info(
+                "[MANAGER] %s rechargé après requête (libre: %.2f Go)",
+                model_type.value,
+                free_gb_after,
+            )
+        except Exception as e:
+            logger.warning(
+                "[MANAGER] Échec du rechargement de %s après éviction OOM: %s",
+                model_type.value,
+                e,
+            )
+
+    async def _run_with_oom_eviction(
+        self,
+        model_type: ModelType,
+        request_func: Callable,
+        model: Any,
+    ):
+        """Run a request, evicting the other model on a real CUDA OOM.
+
+        On OOM: unload the OTHER model, free the GPU cache, then retry the
+        request exactly once (a second OOM is propagated, no loop).
+        Evicted models are reloaded afterwards if VRAM allows it.
+        """
+        other = _other_model(model_type)
+        local_evicted: list = []
+
+        try:
+            try:
+                result = await request_func(model)
+            except Exception as e:
+                if not _is_cuda_oom(e):
+                    raise
+                free_before, _ = _vram_gb()
+                logger.warning(
+                    "[MANAGER] OOM détecté sur %s — déchargement de %s "
+                    "(libre avant: %.2f Go)",
+                    model_type.value,
+                    other.value,
+                    free_before,
+                )
+                free_after = await self._evict_model(other)
+                if other not in self.evicted_models:
+                    self.evicted_models.append(other)
+                local_evicted.append(other)
+                logger.warning(
+                    "[MANAGER] %s déchargé — VRAM libre: %.2f Go — retry %s",
+                    other.value,
+                    free_after,
+                    model_type.value,
+                )
+                # Single retry only — a second OOM is propagated as-is.
+                result = await request_func(model)
+                logger.info(
+                    "[MANAGER] Requête %s réussie après éviction", model_type.value
+                )
+            return result
+        except Exception as e:
+            if _is_cuda_oom(e):
+                logger.error(
+                    "[MANAGER] OOM persistant sur %s après éviction de %s "
+                    "(libre: %.2f Go) — erreur propagée",
+                    model_type.value,
+                    other.value,
+                    _vram_gb()[0],
+                )
+            raise
+        finally:
+            # Restore the keep-both state: reload the model(s) evicted by THIS
+            # request only (a concurrent request may own other evictions).
+            for evicted_model in local_evicted:
+                await self._reload_evicted_model(evicted_model)
+
+    async def process_request(
+        self,
+        model_type: ModelType,
+        request_func: Callable,
+        evict_on_oom: bool = False,
+    ):
+        """Process a request with queue management, swap and OOM eviction.
 
         Args:
             model_type: Type of model needed for this request
-            request_func: Async function that takes the model and returns a result
+            request_func: Async function taking the model and returning a result
+            evict_on_oom: If True (and OOM_EVICTION / keep-both allow it), a real
+                CUDA OOM unloads the OTHER model to free VRAM, then the request
+                is retried once.
 
         Returns:
             The result of the request function
         """
         # Wait for model to be ready (handles swapping)
         model = await self.get_model(model_type)
-        
+
+        if self._eviction_enabled(evict_on_oom):
+            return await self._run_with_oom_eviction(model_type, request_func, model)
+
         # Execute the request
         return await request_func(model)
 
@@ -508,4 +779,7 @@ class ModelManager:
             # Mode keep-both : liste des modèles chargés (ex. ["stt", "tts"])
             "keep_both": self.keep_both,
             "loaded_models": sorted(m.value for m in self.loaded_models),
+            # Éviction OOM : activée ou non, et modèles en attente de rechargement
+            "oom_eviction": self.oom_eviction,
+            "evicted_models": sorted(m.value for m in self.evicted_models),
         }
