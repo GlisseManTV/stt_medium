@@ -127,6 +127,9 @@ class ModelManager:
         self.oom_eviction = oom_eviction
         # Modèles déchargés par éviction OOM (à recharger si la VRAM le permet)
         self.evicted_models: list = []
+        # Tâches de fond (fire-and-forget, ex. rechargement TTS) — empêche le
+        # ramassage (GC) avant leur terminaison.
+        self._background_tasks: set = set()
         
         # Engine registry
         self.engines = {}
@@ -570,6 +573,156 @@ class ModelManager:
             logger.warning("[MANAGER] Échec du nettoyage GPU: %s", e)
 
         return _vram_gb()[0]
+
+    async def evict_both_for_stt(self) -> float:
+        """Décharge STT ET TTS pour libérer un maximum de VRAM (mode swap).
+
+        Stratégie « swap complet » : quand les chunks restent en OOM même après
+        l'éviction du seul modèle co-chargé (~2.5 Go libérés), Whisper large-v3
+        peut avoir besoin de davantage de VRAM que disponible, ou la
+        fragmentation CUDA peut bloquer l'allocation. Décharger les DEUX modèles
+        libère alors ~5 Go : Whisper peut être rechargé seul avec ~5 Go libres.
+
+        Appelé depuis le thread worker du chunker (cascade OOM) via un callback
+        synchrone : les engines sont déchargés via ``unload_sync()`` quand
+        disponible (pas d'event loop requis), sinon via ``unload()``.
+
+        Returns:
+            VRAM libre après décharge (Go). 0.0 si l'information n'est pas
+            disponible.
+        """
+        free_before, _ = _vram_gb()
+        logger.warning(
+            "[OOM Cascade] VRAM insuffisante — décharge des 2 modèles pour "
+            "maximiser VRAM (libre avant: %.2f Go)",
+            free_before,
+        )
+
+        # Décharger chaque modèle chargé (STT et TTS en mode keep-both).
+        for model_type in list(self.loaded_models):
+            engine = self._get_engine(model_type)
+            if engine is None:
+                continue
+            try:
+                if hasattr(engine, "unload_sync"):
+                    engine.unload_sync()
+                elif hasattr(engine, "unload"):
+                    # async unloading may need the event loop — handle both
+                    # contexts (worker thread vs. event loop) gracefully.
+                    try:
+                        import asyncio as _asyncio
+                        _asyncio.get_running_loop()
+                        await engine.unload()
+                    except RuntimeError:
+                        if hasattr(engine, "unload_sync"):
+                            engine.unload_sync()
+                        else:
+                            _asyncio.run(engine.unload())
+            except Exception as e:
+                logger.warning(
+                    "[OOM Cascade] Échec du déchargement %s: %s",
+                    model_type.value,
+                    e,
+                )
+            self.loaded_models.discard(model_type)
+            if self.current_model == model_type:
+                self.current_model = None
+                self.loaded_model = None
+
+        # FIX Bug #3 : après un OOM (et au-delà de empty_cache()), la VRAM
+        # peut rester "pinned" par le contexte CUDA corrompu. On appelle le
+        # reset complet (empty_cache + synchronize + ipc_collect) et on log
+        # la VRAM APRÈS le reset pour confirmer la libération.
+        try:
+            from src.stt.core.memory import reset_cuda_context
+            reset_cuda_context()
+        except Exception as e:
+            logger.warning(
+                "[OOM Cascade] Échec du reset CUDA après décharge: %s", e
+            )
+
+        # Marquer les DEUX modèles comme évacués (rechargés à la demande ou en
+        # arrière-plan après la transcription via reload_tts_background).
+        for model_type in (ModelType.STT, ModelType.TTS):
+            if model_type not in self.evicted_models:
+                self.evicted_models.append(model_type)
+
+        free_after, _ = _vram_gb()
+        logger.warning(
+            "[OOM Cascade] STT déchargé, TTS déchargé — VRAM libre: %.2f Go "
+            "(libre avant: %.2f, libéré: %.2f Go)",
+            free_after,
+            free_before,
+            free_after - free_before,
+        )
+        return free_after
+
+    async def reload_tts_background(self) -> bool:
+        """Recharge TTS en arrière-plan (fire-and-forget, ne bloque pas la réponse).
+
+        Utilisé après une transcription en mode swap (les 2 modèles ont été
+        déchargés) : le client a reçu sa réponse, le rechargement de XTTS se
+        fait en tâche de fond pour ne pas retarder la réponse.
+
+        Returns:
+            True si le rechargement a été planifié (ou terminé), False sinon
+            (TTS déjà chargé, pas de TTS, ou boucle d'event loop indisponible).
+        """
+        if not self.keep_both:
+            return False
+        if ModelType.TTS in self.loaded_models:
+            return False
+        engine = self._get_engine(ModelType.TTS)
+        if engine is None:
+            return False
+
+        logger.info("[MANAGER] Rechargement TTS en arrière-plan")
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop is not None:
+            # Tâche de fond sur la boucle en cours (fire-and-forget).
+            task = loop.create_task(self._reload_tts_task())
+            # Empêcher le ramassage (GC) de la tâche avant sa fin.
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+        else:
+            # Pas de boucle en cours : lancer dans une boucle dédiée.
+            import threading
+
+            def _run():
+                async def _main():
+                    await self._reload_tts_task()
+
+                try:
+                    asyncio.run(_main())
+                except Exception as e:
+                    logger.warning(
+                        "[MANAGER] Échec du rechargement TTS en arrière-plan: %s", e
+                    )
+
+            threading.Thread(
+                target=_run, name="tts-reload-bg", daemon=True
+            ).start()
+        return True
+
+    async def _reload_tts_task(self):
+        """Coroutine de rechargement TTS en arrière-plan (best-effort)."""
+        try:
+            # _reload_evicted_model logue déjà "[MANAGER] tts rechargé ..."
+            await self._reload_evicted_model(ModelType.TTS)
+            if ModelType.TTS in self.loaded_models:
+                free_gb, _ = _vram_gb()
+                logger.info(
+                    "[MANAGER] TTS rechargé — VRAM libre: %.2f Go", free_gb
+                )
+        except Exception as e:
+            logger.warning(
+                "[MANAGER] Échec du rechargement TTS en arrière-plan: %s", e
+            )
 
     async def _reload_evicted_model(self, model_type: ModelType):
         """Try to reload a model evicted by OOM eviction, if VRAM allows it.

@@ -138,15 +138,23 @@ def clear_gpu_memory() -> None:
 
 
 def reset_cuda_context() -> None:
-    """Reset GPU memory state after a CUDA error.
+    """Reset GPU memory state after a CUDA error (OOM / contexte corrompu).
 
-    Goes beyond ``clear_gpu_memory()``: resets peak stats and synchronizes.
-    Used by the transcription retry cascade to give the next attempt a clean
-    slate (the corrupted-context recovery itself requires re-creating the
-    model — see ``TranscriptionService``).
+    Goes beyond ``clear_gpu_memory()``: ajoute ``torch.cuda.ipc_collect()``
+    (libère les blocs mémoire IPC échangés entre processus — la VRAM peut
+    rester "pinned" par un contexte CUDA mort après un OOM) puis synchronise.
+    Used by the transcription retry cascade and by the swap-complet OOM
+    strategy to give the next attempt a clean slate (the corrupted-context
+    recovery itself requires re-creating the model — see
+    ``TranscriptionService``).
     """
     if torch.cuda.is_available():
         try:
+            # Libère les blocs IPC partagés entre processus (best-effort).
+            try:
+                torch.cuda.ipc_collect()
+            except Exception:
+                pass
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
         except Exception as e:

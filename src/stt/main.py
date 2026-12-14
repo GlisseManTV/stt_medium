@@ -65,12 +65,12 @@ class STTEngineWrapper:
                 "[STT] Whisper chargé — VRAM GPU: libre=%.2f Go", _vram_free_gb()
             )
 
-    async def unload(self):
-        """Unload the Whisper model and actually free the GPU memory.
+    def unload_sync(self):
+        """Unload the Whisper model and free GPU memory (synchronous — callable from worker threads).
 
-        Resets the routes module-level singleton (``_model`` / ``_service``) so
-        no reference to the WhisperModel survives anywhere, then clears the CUDA
-        cache to release VRAM.
+        Unlike :meth:`unload`, this method is a plain synchronous function that
+        can be called from a ``ThreadPoolExecutor`` worker thread without
+        needing an event loop.
         """
         import torch
 
@@ -86,8 +86,17 @@ class STTEngineWrapper:
             torch.cuda.synchronize()
 
         logger.info(
-            "[STT] Whisper déchargé — VRAM GPU: libre=%.2f Go", _vram_free_gb()
+            "[STT] Whisper déchargé (sync) — VRAM GPU: libre=%.2f Go", _vram_free_gb()
         )
+
+    async def unload(self):
+        """Unload the Whisper model and actually free the GPU memory (async wrapper).
+
+        Delegates to :meth:`unload_sync` — the actual work is fully
+        synchronous; this thin async wrapper exists for callers that
+        ``await engine.unload()`` from the event loop.
+        """
+        self.unload_sync()
 
     @property
     def model(self):

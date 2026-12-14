@@ -271,63 +271,265 @@ def get_transcription_service(chunk_size_manager=None) -> TranscriptionService:
     return _service
 
 
-def make_evict_callback(model_manager, loop):
-    """Return an ASYNCHRONOUS OOM eviction callback for the chunker cascade.
+def make_evict_callback(model_manager, model_type):
+    """Return a SYNCHRONOUS OOM eviction callback for the chunker cascade.
 
-    The chunker runs in worker threads (ThreadPoolExecutor); the callback is
-    invoked from those threads. It must therefore be safe to call from a
-    non-async context.
+    Unlike the previous fire-and-forget version (which used asyncio
+    ``run_coroutine_threadsafe`` on a potentially *blocked* event loop —
+    the loop is blocked by ``run_in_executor`` waiting for the chunker to
+    finish, so the scheduled coroutine never runs), this callback directly
+    unloads the OTHER model from the worker thread, **blocking until VRAM
+    is freed**.  This guarantees the chunker retry executes on a clean
+    CUDA context.
 
-    IMPORTANT: This callback is NON-BLOCKING. It schedules the eviction on the
-    event loop but does NOT wait for the result. Waiting (future.result()) would
-    cause a deadlock because the event loop is blocked waiting for the chunker
-    to complete.
-
-    The ModelManager._run_with_oom_eviction already handles eviction correctly
-    at the request level (with proper retry). This callback is a fallback for
-    chunk-level OOM that occurs during parallel transcription.
+    The model to evict is determined at **creation** time from the
+    *model_type* argument (the model currently in use for the request),
+    so there is no dependence on the mutable ``model_manager.current_model``
+    which may change concurrently (e.g. by a TTS request in keep-both mode).
 
     Args:
-        model_manager: the active ModelManager (from app.state)
-        loop: the running event loop (captured in the request coroutine)
+        model_manager: the active ModelManager (from ``app.state``)
+        model_type: the ``ModelType`` being used by this request (e.g. STT),
+            so the callback knows to evict the **other** model (e.g. TTS).
 
     Returns None when the eviction is not applicable (swap mode, eviction
     disabled, or no ModelManager): the chunker then skips the eviction step.
     """
-    from src.core.model_manager import ModelType
+    from src.core.model_manager import ModelType, _other_model, _vram_gb
 
     if model_manager is None:
         return None
     if not model_manager.oom_eviction or not model_manager.keep_both:
         return None
-    if loop is None or not loop.is_running():
-        # Event loop unknown/not running (e.g. unit tests): fall back to a
-        # no-op so the cascade is never blocked.
-        return None
 
-    def evict_other_model() -> None:
-        """Schedule eviction of the co-loaded model (non-blocking, fire-and-forget).
-        
-        This callback is invoked from worker threads (ThreadPoolExecutor).
-        It schedules the eviction on the event loop WITHOUT waiting for the
-        result, to avoid deadlock.
-        
-        The ModelManager will handle the retry at the request level via
-        _run_with_oom_eviction if the OOM persists.
+    # Determine the model to evict NOW (at creation time), not at invocation
+    # time.  _other_model(STT) → TTS; _other_model(TTS) → STT.
+    other = _other_model(model_type)
+
+    def evict_callback() -> float:
+        """Synchronously evict the other model from the worker thread.
+
+        Blocks until VRAM is freed, so the chunker retry sees the freed
+        memory.  Returns the VRAM freed (GB).
         """
-        other = ModelType.TTS if model_manager.current_model == ModelType.STT else ModelType.STT
         _logger.warning(
-            "[EVICT] OOM détecté au niveau chunk — éviction asynchrone du modèle %s "
-            "(non-bloquant, le ModelManager gérera le retry)",
+            "[EVICT] Début éviction modèle %s depuis worker thread",
             other.value,
         )
-        # Schedule eviction on the event loop (fire-and-forget)
-        # Do NOT wait for the result to avoid deadlock
-        asyncio.run_coroutine_threadsafe(
-            model_manager._evict_model(other), loop
-        )
+        try:
+            free_before, _ = _vram_gb()
 
-    return evict_other_model
+            engine = model_manager._get_engine(other)
+            if engine is not None and hasattr(engine, "unload_sync"):
+                try:
+                    # Call the synchronous unload directly — no event loop
+                    # needed, safe from ThreadPoolExecutor worker threads.
+                    engine.unload_sync()
+                except Exception as e:
+                    _logger.warning(
+                        "[EVICT] Échec engine.unload_sync() %s: %s",
+                        other.value,
+                        e,
+                    )
+
+            # Update model manager state so the engine is marked unloaded.
+            model_manager.loaded_models.discard(other)
+            if model_manager.current_model == other:
+                model_manager.current_model = None
+                model_manager.loaded_model = None
+
+            # Force CUDA cleanup (belt-and-suspenders beyond engine.unload()).
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    torch.cuda.synchronize()
+            except Exception:
+                pass
+
+            free_after, _ = _vram_gb()
+            freed = free_after - free_before
+            _logger.warning(
+                "[EVICT] Modèle %s déchargé — VRAM libérée: %.2f Go "
+                "(libre avant: %.2f, libre après: %.2f)",
+                other.value,
+                freed,
+                free_before,
+                free_after,
+            )
+            return freed
+        except Exception as e:
+            _logger.error(
+                "[EVICT] Échec éviction %s: %s(%s) — cause: %r",
+                other.value,
+                type(e).__name__,
+                e,
+                e.__cause__,
+            )
+            raise
+
+    return evict_callback
+
+
+def make_evict_both_callback(model_manager):
+    """Return a SYNCHRONOUS swap-complet callback for the chunker cascade.
+
+    Contrairement à :func:`make_evict_callback` (qui n'évince que l'AUTRE
+    modèle, ~2.5 Go libérés), ce callback décharge **STT ET TTS** pour
+    maximiser la VRAM libre (~5 Go libérés). Il est déclenché par la cascade
+    OOM du chunker quand les chunks restent en OOM après réduction de chunk
+    size : Whisper large-v3 peut avoir besoin de plus de VRAM que disponible
+    pour les gros fichiers, ou la fragmentation mémoire CUDA peut bloquer les
+    allocations. La transcription continue alors en **mode swap** (Whisper
+    seul, rechargé depuis zéro par la cascade avec ~5 Go disponibles), puis
+    TTS est rechargé en arrière-plan après la réponse.
+
+    Le callback est SYNCHRONE (appelé depuis le worker thread du chunker) :
+    il utilise ``unload_sync()`` sur les engines quand disponible, sans
+    event loop — comme :func:`make_evict_callback`.
+
+    Args:
+        model_manager: the active ModelManager (from ``app.state``)
+
+    Returns None when the strategy is not applicable (swap mode, eviction
+    disabled, or no ModelManager): the chunker then skips the swap step.
+    """
+    if model_manager is None:
+        return None
+    if not model_manager.oom_eviction or not model_manager.keep_both:
+        return None
+
+    from src.core.model_manager import ModelType, _vram_gb
+
+    def evict_both_callback() -> float:
+        """Synchronously unload BOTH models from the worker thread.
+
+        Blocks until VRAM is freed. Returns the free VRAM (GB) after the
+        unload (device-wide), so the caller can log it.
+        """
+        _logger.warning(
+            "[OOM Cascade] VRAM insuffisante — décharge des 2 modèles "
+            "pour maximiser VRAM"
+        )
+        try:
+            free_before, _ = _vram_gb()
+
+            for model_type in (ModelType.STT, ModelType.TTS):
+                engine = model_manager._get_engine(model_type)
+                if engine is None:
+                    continue
+                if hasattr(engine, "unload_sync"):
+                    try:
+                        # Call the synchronous unload directly — no event
+                        # loop needed, safe from ThreadPoolExecutor threads.
+                        engine.unload_sync()
+                    except Exception as e:
+                        _logger.warning(
+                            "[OOM Cascade] Échec engine.unload_sync() %s: %s",
+                            model_type.value,
+                            e,
+                        )
+
+                # Update model manager state so the engine is marked unloaded.
+                model_manager.loaded_models.discard(model_type)
+                if model_manager.current_model == model_type:
+                    model_manager.current_model = None
+                    model_manager.loaded_model = None
+                if model_type not in model_manager.evicted_models:
+                    model_manager.evicted_models.append(model_type)
+
+            # Force CUDA cleanup (belt-and-suspenders beyond engine.unload()).
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    torch.cuda.synchronize()
+            except Exception:
+                pass
+
+            free_after, _ = _vram_gb()
+            _logger.warning(
+                "[OOM Cascade] STT déchargé, TTS déchargé — VRAM libre: "
+                "%.2f Go (libre avant: %.2f, libéré: %.2f Go)",
+                free_after,
+                free_before,
+                free_after - free_before,
+            )
+            return free_after
+        except Exception as e:
+            _logger.error(
+                "[OOM Cascade] Échec de la décharge des 2 modèles: "
+                "%s(%s) — cause: %r",
+                type(e).__name__,
+                e,
+                e.__cause__,
+            )
+            raise
+
+    return evict_both_callback
+
+
+def _schedule_tts_reload(model_manager) -> None:
+    """Planifie le rechargement TTS en arrière-plan après une transcription.
+
+    Appelé après ``transcribe_chunked()`` quand le swap complet a eu lieu
+    (les 2 modèles déchargés). Fire-and-forget : ne bloque pas la réponse.
+    Silencieux si le TTS n'est pas actif ou si le rechargement échoue.
+
+    FIX Bug #2 : ``ModelManager.reload_tts_background()`` est une coroutine
+    ``async def`` — l'appeler sans ``await`` (comme le faisait l'ancien code)
+    laissait la coroutine non-awaitée (RuntimeWarning: coroutine
+    '...reload_tts_background' was never awaited) et le rechargement ne
+    partait jamais. On gère désormais explicitement les deux contextes :
+
+    - Boucle d'event loop présente (endpoint async) : la coroutine est
+      schedulée via ``asyncio.create_task`` sur la boucle en cours.
+    - Pas de boucle (contexte sync) : la coroutine est exécutée dans un
+      thread dédié via ``asyncio.run``.
+    """
+    if model_manager is None:
+        return
+    try:
+        # Récupérer la coroutine (ne lance rien tant qu'elle n'est pas awaitée)
+        coro = model_manager.reload_tts_background()
+    except Exception as e:
+        _logger.warning(
+            "[MANAGER] Impossible de planifier le rechargement TTS: %s", e
+        )
+        return
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop is not None:
+        # Contexte async (endpoint FastAPI) : scheduler la coroutine sur la
+        # boucle en cours (fire-and-forget, ne bloque pas la réponse).
+        task = loop.create_task(coro)
+        # Empêcher le ramassage (GC) de la tâche avant sa fin.
+        model_manager._background_tasks.add(task)
+        task.add_done_callback(model_manager._background_tasks.discard)
+    else:
+        # Contexte sync : exécuter la coroutine dans un thread dédié.
+        import threading
+
+        def _run():
+            try:
+                asyncio.run(coro)
+            except Exception as e:
+                _logger.warning(
+                    "[MANAGER] Échec du rechargement TTS en arrière-plan: %s", e
+                )
+
+        threading.Thread(
+            target=_run, name="tts-reload-bg", daemon=True
+        ).start()
+
+    _logger.info(
+        "[MANAGER] Rechargement TTS en arrière-plan planifié "
+        "(swap complet OOM)"
+    )
 
 
 def reset_model() -> None:
@@ -448,11 +650,19 @@ async def transcribe(
         gpu_monitor = GPUMemoryMonitor()
         chunker = AudioChunker()
 
-        # Callback d'éviction OOM pour la cascade chunk-level (mode keep-both
+        # Callback de swap complet pour la cascade chunk-level (mode keep-both
         # uniquement ; None en mode swap ou si l'éviction est désactivée).
-        # Capturé dans la coroutine : la boucle d'événements courante est
-        # celle qui exécutera le callback depuis les threads du chunker.
-        evict_callback = make_evict_callback(model_manager, asyncio.get_running_loop())
+        # Décharge STT ET TTS pour maximiser la VRAM libre (~5 Go) quand les
+        # chunks restent en OOM après réduction de chunk size.
+        evict_both_callback = make_evict_both_callback(model_manager)
+        # Drapeau : le swap complet a été déclenché pendant la transcription →
+        # recharger TTS en arrière-plan après la réponse (voir plus bas).
+        evicted_both = {"value": False}
+
+        def _evict_both_wrapper() -> float:
+            """Wrapper qui marque le swap complet puis délègue au callback."""
+            evicted_both["value"] = True
+            return evict_both_callback()
 
         try:
             start_time = perf_counter()
@@ -494,7 +704,7 @@ async def transcribe(
                         duration,
                         options=stt_options,
                         reserved_vram_gb=reserved_vram,
-                        evict_callback=evict_callback,
+                        evict_both_callback=_evict_both_wrapper,
                     )
 
                 print("[INFO] Audio within limits, using direct transcription")
@@ -505,6 +715,11 @@ async def transcribe(
             segments, info = await model_manager.process_request(
                 ModelType.STT, _transcribe_with_model, evict_on_oom=True
             )
+
+            # Recharger TTS en arrière-plan si le swap complet a eu lieu
+            # (fire-and-forget : ne bloque pas la réponse).
+            if evicted_both["value"]:
+                _schedule_tts_reload(model_manager)
 
             # Build text from segments
             text = "".join([segment.text for segment in segments])
@@ -710,9 +925,17 @@ async def translate(
         gpu_monitor = GPUMemoryMonitor()
         chunker = AudioChunker()
 
-        # Callback d'éviction OOM pour la cascade chunk-level (mode keep-both
+        # Callback de swap complet pour la cascade chunk-level (mode keep-both
         # uniquement ; None en mode swap ou si l'éviction est désactivée).
-        evict_callback = make_evict_callback(model_manager, asyncio.get_running_loop())
+        evict_both_callback = make_evict_both_callback(model_manager)
+        # Drapeau : le swap complet a été déclenché → recharger TTS après la
+        # réponse (fire-and-forget).
+        evicted_both = {"value": False}
+
+        def _evict_both_wrapper() -> float:
+            """Wrapper qui marque le swap complet puis délègue au callback."""
+            evicted_both["value"] = True
+            return evict_both_callback()
 
         try:
             start_time = perf_counter()
@@ -749,7 +972,7 @@ async def translate(
                             "prompt": prompt or None,
                         },
                         reserved_vram_gb=reserved_vram,
-                        evict_callback=evict_callback,
+                        evict_both_callback=_evict_both_wrapper,
                     )
 
                 print("[STT] Audio within limits, using direct translation")
@@ -758,6 +981,10 @@ async def translate(
             segments, info = await model_manager.process_request(
                 ModelType.STT, _translate_with_model, evict_on_oom=True
             )
+
+            # Recharger TTS en arrière-plan si le swap complet a eu lieu.
+            if evicted_both["value"]:
+                _schedule_tts_reload(model_manager)
 
             text = "".join([segment.text for segment in segments])
             processing_time = perf_counter() - start_time

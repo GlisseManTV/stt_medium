@@ -25,6 +25,7 @@ mock_faster_whisper = MagicMock()
 mock_faster_whisper.WhisperModel = MagicMock
 sys.modules['faster_whisper'] = mock_faster_whisper
 
+from src.core.model_manager import ModelType
 from src.stt.core.chunking import AudioChunker, ChunkSizeManager, BatchSizeManager, Chunk
 from src.stt.core.transcription import TranscriptionService, ChunkOOMError
 from src.stt.core.memory import (
@@ -414,10 +415,7 @@ class TestMakeEvictCallback:
         model_manager.oom_eviction = True
         model_manager.keep_both = False
 
-        loop = Mock()
-        loop.is_running.return_value = True
-
-        assert make_evict_callback(model_manager, loop) is None
+        assert make_evict_callback(model_manager, ModelType.STT) is None
 
     def test_returns_none_when_eviction_disabled(self):
         """Éviction désactivée → callback None."""
@@ -427,10 +425,7 @@ class TestMakeEvictCallback:
         model_manager.oom_eviction = False
         model_manager.keep_both = True
 
-        loop = Mock()
-        loop.is_running.return_value = True
-
-        assert make_evict_callback(model_manager, loop) is None
+        assert make_evict_callback(model_manager, ModelType.STT) is None
 
 
 # ---------------------------------------------------------------------------
@@ -596,10 +591,7 @@ class TestEvictionOnPersistentOom:
         """Pas de ModelManager → callback None."""
         from src.stt.api.routes import make_evict_callback
 
-        loop = Mock()
-        loop.is_running.return_value = True
-
-        assert make_evict_callback(None, loop) is None
+        assert make_evict_callback(None, ModelType.STT) is None
 
     @patch("src.stt.core.chunking.clear_gpu_memory")
     @patch("src.stt.core.chunking.get_gpu_vram_gb", return_value=8.0)
@@ -679,13 +671,8 @@ class TestEvictionOnPersistentOom:
         model_manager = Mock()
         model_manager.oom_eviction = True
         model_manager.keep_both = True
-        model_manager.current_model = Mock()
-        model_manager.current_model.value = "stt"
 
-        loop = Mock()
-        loop.is_running.return_value = True
-
-        callback = make_evict_callback(model_manager, loop)
+        callback = make_evict_callback(model_manager, ModelType.STT)
         assert callback is not None
         assert callable(callback)
 

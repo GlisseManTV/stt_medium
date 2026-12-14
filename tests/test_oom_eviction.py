@@ -42,6 +42,7 @@ def make_mock_engine(name="engine"):
     engine = MagicMock()
     engine.load = AsyncMock()
     engine.unload = AsyncMock()
+    engine.unload_sync = MagicMock()
     engine.name = name
     return engine
 
@@ -355,95 +356,121 @@ class TestOomEvictionConfig:
         manager._cancel_timer()
 
 
-class TestEvictCallbackNoDeadlock:
-    """Tests pour vérifier que le callback d'éviction ne deadlock pas.
-    
-    Le callback d'éviction est appelé depuis les workers du ThreadPoolExecutor
-    dans le chunker. Il ne doit PAS bloquer en attendant le résultat de
-    l'éviction, car la boucle d'événements est bloquée en attendant le chunker.
+def _run_in_thread(fn, timeout: float = 5.0):
+    """Exécuter fn dans un thread worker (pas d'event loop — comme le chunker)."""
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(fn).result(timeout=timeout)
+
+
+class TestEvictCallbackSynchronous:
+    """Tests du callback d'éviction synchrone (depuis les workers du chunker).
+
+    Le callback est appelé depuis les threads ThreadPoolExecutor du chunker.
+    Il doit évincer SYNCHRONEMENT le bon modèle (l'AUTRE, pas celui en cours
+    d'utilisation) et bloquer jusqu'à ce que la VRAM soit libérée.
+
+    NOTE : le callback appelle engine.unload_sync() directement (pas d'event
+    loop requis) — d'où _run_in_thread qui simule le contexte worker du
+    chunker (ThreadPoolExecutor).
     """
 
     @pytest.mark.asyncio
-    async def test_evict_callback_does_not_block(self):
-        """Le callback d'éviction ne doit pas bloquer (fire-and-forget)."""
+    async def test_evict_callback_targets_correct_model(self):
+        """Bug #1 : avec model_type=STT, le callback cible TTS (pas STT)."""
         # Mock faster_whisper avant d'importer routes.py
-        from unittest.mock import MagicMock
         import sys
-        
+
         if 'faster_whisper' not in sys.modules:
             mock_faster_whisper = MagicMock()
             mock_faster_whisper.WhisperModel = MagicMock()
             sys.modules['faster_whisper'] = mock_faster_whisper
-        
+
         from src.stt.api.routes import make_evict_callback
-        
+
         manager, stt_engine, tts_engine = await make_manager()
-        
-        # Simuler une boucle d'événements en cours d'exécution
-        import asyncio
-        loop = asyncio.get_running_loop()
-        
-        # Créer le callback d'éviction
-        callback = make_evict_callback(manager, loop)
+        # current_model = TTS (set by startup_load, last model loaded)
+        # La signature change : model_type=STT → _other_model(STT) → TTS
+        callback = make_evict_callback(manager, ModelType.STT)
         assert callback is not None
-        
-        # Appeler le callback depuis un thread worker (simulé)
-        # Il ne doit pas bloquer, même si l'éviction prend du temps
-        import threading
-        
-        call_completed = threading.Event()
-        
-        def worker():
-            try:
-                callback()
-                call_completed.set()
-            except Exception as e:
-                # Le callback ne doit jamais lever d'exception
-                call_completed.set()
-        
-        thread = threading.Thread(target=worker)
-        thread.start()
-        
-        # Le thread doit se terminer rapidement (pas de deadlock)
-        # Attendre 2 secondes max (au lieu de 120s avant le fix)
-        completed = call_completed.wait(timeout=2.0)
-        
-        assert completed, (
-            "Le callback d'éviction a deadlock — il a bloqué plus de 2 secondes. "
-            "C'est le bug qui causait le TimeoutError après 120s."
-        )
-        
-        thread.join(timeout=1.0)
-        assert not thread.is_alive(), "Le thread worker est toujours bloqué"
-        
+
+        # Appeler le callback depuis un thread worker (pas d'event loop)
+        _run_in_thread(callback)
+
+        # TTS déchargé (unload_sync appelé directement dans le worker thread)
+        tts_engine.unload_sync.assert_called_once()
+        # STT jamais déchargé
+        stt_engine.unload_sync.assert_not_called()
+        # State mis à jour
+        assert ModelType.TTS not in manager.loaded_models
+        manager._cancel_timer()
+
+    @pytest.mark.asyncio
+    async def test_evict_callback_symmetric_tts_targets_stt(self):
+        """Symétrie : avec model_type=TTS, le callback cible STT (pas TTS)."""
+        import sys
+
+        if 'faster_whisper' not in sys.modules:
+            mock_faster_whisper = MagicMock()
+            mock_faster_whisper.WhisperModel = MagicMock()
+            sys.modules['faster_whisper'] = mock_faster_whisper
+
+        from src.stt.api.routes import make_evict_callback
+
+        manager, stt_engine, tts_engine = await make_manager()
+        callback = make_evict_callback(manager, ModelType.TTS)
+
+        _run_in_thread(callback)
+
+        # STT déchargé (c'est l'autre modèle)
+        stt_engine.unload_sync.assert_called_once()
+        # TTS jamais déchargé
+        tts_engine.unload_sync.assert_not_called()
+        assert ModelType.STT not in manager.loaded_models
+        manager._cancel_timer()
+
+    @pytest.mark.asyncio
+    async def test_evict_callback_does_not_deadlock(self):
+        """Le callback synchrone ne deadlock pas (appel direct, pas d'event loop)."""
+        import sys
+
+        if 'faster_whisper' not in sys.modules:
+            mock_faster_whisper = MagicMock()
+            mock_faster_whisper.WhisperModel = MagicMock()
+            sys.modules['faster_whisper'] = mock_faster_whisper
+
+        from src.stt.api.routes import make_evict_callback
+
+        manager, stt_engine, tts_engine = await make_manager()
+        callback = make_evict_callback(manager, ModelType.STT)
+        assert callback is not None
+
+        # Simuler l'appel depuis le worker thread du chunker (ThreadPoolExecutor)
+        _run_in_thread(callback)
+
         manager._cancel_timer()
 
     @pytest.mark.asyncio
     async def test_evict_callback_returns_none_when_disabled(self):
         """Le callback retourne None quand l'éviction est désactivée."""
         from src.stt.api.routes import make_evict_callback
-        
-        # Manager avec éviction désactivée
+
         manager = ModelManager(keep_both=True, oom_eviction=False)
-        import asyncio
-        loop = asyncio.get_running_loop()
-        
-        callback = make_evict_callback(manager, loop)
+
+        callback = make_evict_callback(manager, ModelType.STT)
         assert callback is None
-        
+
         manager._cancel_timer()
 
     @pytest.mark.asyncio
     async def test_evict_callback_returns_none_in_swap_mode(self):
         """Le callback retourne None en mode swap (pas de keep-both)."""
         from src.stt.api.routes import make_evict_callback
-        
-        # Manager en mode swap
+
         manager = ModelManager(keep_both=False, oom_eviction=True)
-        import asyncio
-        loop = asyncio.get_running_loop()
-        
-        callback = make_evict_callback(manager, loop)
+
+        callback = make_evict_callback(manager, ModelType.STT)
         assert callback is None
-        
+
         manager._cancel_timer()

@@ -237,12 +237,18 @@ class TTSEngine:
         msg = str(exc).lower()
         return "license" in msg or "cpml" in msg or "terms of service" in msg
 
-    async def unload(self):
-        """Unload the model and free VRAM."""
+    def unload_sync(self):
+        """Unload the model and free VRAM (synchronous — callable from worker threads).
+
+        Unlike :meth:`unload`, this method is a plain synchronous function that
+        can be called from a ``ThreadPoolExecutor`` worker thread without
+        needing an event loop.  All operations (model deletion, CUDA cache
+        release) are already synchronous internally.
+        """
         if not self._loaded:
             return
 
-        logger.info("[TTS] Déchargement XTTS-v2...")
+        logger.info("[TTS] Déchargement XTTS-v2 (sync)...")
 
         try:
             del self.model
@@ -256,13 +262,22 @@ class TTSEngine:
                 torch.cuda.synchronize()
 
             logger.info(
-                "[TTS] XTTS-v2 déchargé — VRAM GPU: libre=%.2f Go",
+                "[TTS] XTTS-v2 déchargé (sync) — VRAM GPU: libre=%.2f Go",
                 self._vram_free_gb(),
             )
         except Exception as e:
-            logger.warning("[TTS] Erreur pendant le déchargement: %s", e)
+            logger.warning("[TTS] Erreur pendant le déchargement (sync): %s", e)
             self.model = None
             self._loaded = False
+
+    async def unload(self):
+        """Unload the model and free VRAM (async wrapper for compatibility).
+
+        Delegates to :meth:`unload_sync` — the actual work is fully
+        synchronous; this thin async wrapper exists for callers that
+        ``await engine.unload()`` from the event loop.
+        """
+        self.unload_sync()
 
     @staticmethod
     def _vram_free_gb() -> float:

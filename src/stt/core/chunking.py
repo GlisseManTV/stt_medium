@@ -392,25 +392,31 @@ class AudioChunker:
         audio_path: str,
         temp_dir: str,
         failed_chunk: Chunk,
-        evict_callback: Optional[Callable[[], None]],
+        evict_both_callback: Optional[Callable[[], float]],
         evicted: bool,
+        service: Optional["TranscriptionService"] = None,
     ) -> Tuple[List[Chunk], bool]:
         """Chunk-level OOM recovery cascade (synchronous).
 
         Order (cheapest first):
         1. **Reduce chunk size** and re-split the failed region from the
-           source file (cheaper than evicting a model);
-        2. **Eviction** (keep-both mode): call the (synchronous) eviction
-           callback to unload the co-loaded model and free VRAM, then retry
-           the same region with the current chunk size;
+           source file (cheaper than unloading a model);
+        2. **Swap complet** (keep-both mode) : appeler le callback
+           ``evict_both_callback`` qui décharge STT ET TTS (~5 Go libérés),
+           puis **recrée le modèle Whisper depuis zéro** (contexte CUDA neuf —
+           la fragmentation mémoire CUDA peut bloquer les allocations même
+           quand la VRAM libre suffit). La transcription continue ensuite avec
+           Whisper SEUL (mode swap), avec ~5 Go disponibles.
         3. Otherwise the region is unrecoverable at chunk level.
 
         Args:
             failed_chunk: the chunk that failed with OOM
-            evict_callback: optional synchronous callable that frees VRAM
-                (e.g. ModelManager eviction). None in swap mode.
-            evicted: whether the eviction already happened (avoid evicting
-                twice for the same region)
+            evict_both_callback: optional synchronous callable that unloads
+                BOTH models and returns the freed VRAM (GB). None in swap mode.
+            evicted: whether the swap-complet already happened (avoid
+                triggering it twice)
+            service: optional TranscriptionService — used to re-create the
+                Whisper model from scratch after the swap (fresh CUDA context)
 
         Returns:
             (retry_chunks, evicted) — ``retry_chunks`` are the chunks to retry
@@ -438,46 +444,67 @@ class AudioChunker:
                 return retry_chunks, evicted
             logger.warning("[OOM Cascade] Re-découpage impossible")
 
-        # --- Step 2: eviction (keep-both mode only) ---
-        # L'éviction est déclenchée quand la réduction de chunk size est
-        # épuisée (ou inapplicable) — c'est le moment où le retry après
-        # réduction échoue en OOM. Elle libère la VRAM du modèle co-chargé
-        # (ex. XTTS) pour que le retry du chunk finalise sur un contexte GPU
-        # dégagé.
+        # --- Step 2: swap complet — décharge des DEUX modèles (keep-both) ---
+        # Le swap est déclenché quand la réduction de chunk size est épuisée
+        # (ou inapplicable) — c'est le moment où le retry après réduction
+        # échoue encore en OOM. Au lieu d'évincer seulement l'autre modèle
+        # (~2.5 Go libérés, insuffisants pour les gros chunks 300s ou bloqués
+        # par la fragmentation CUDA), on décharge STT ET TTS (~5 Go libérés),
+        # puis on recrée Whisper depuis zéro et on transcrit en mode swap.
         #
-        # NOTE : en cas d'ÉCHEC de l'éviction, on retourne [] immédiatement
-        # (pas de retry GPU inutile) — le fallback CPU est déclenché plus
-        # haut dans transcribe_chunked (Step 4) via le dictionnaire
-        # retry_ooms. C'est le comportement attendu : l'éviction est la
-        # dernière chance GPU ; si elle échoue, on passe au CPU.
-        if evict_callback is not None and not evicted:
+        # NOTE : en cas d'ÉCHEC du swap, on retourne [] immédiatement (pas de
+        # retry GPU inutile) — le fallback CPU est déclenché plus haut dans
+        # transcribe_chunked (Step 4) via le dictionnaire retry_ooms.
+        if evict_both_callback is not None and not evicted:
             logger.warning(
-                "[OOM Cascade] Chunk %d en OOM — réduction chunk épuisée "
-                "(%ds) → éviction du modèle co-chargé (libère ~2.5 Go) "
-                "puis retry",
+                "[OOM Cascade] VRAM insuffisante — chunk %d en OOM après "
+                "réduction chunk (%ds) → décharge des 2 modèles pour "
+                "maximiser VRAM (~5 Go libérés) puis retry en swap",
                 failed_chunk.index + 1,
                 self.chunk_size_manager.current_chunk_size,
             )
             try:
-                evict_callback()
+                evict_both_callback()
             except Exception as evict_error:
                 # FIX : afficher le TYPE et la CAUSE de l'exception. Un
                 # message vide (ex. TimeoutError(), CancelledError()) est
                 # inutilement silencieux — le type seul diagnostique.
                 logger.error(
-                    "[OOM Cascade] Échec de l'éviction OOM: %s(%s) — cause: %r "
-                    "— le chunk passera au fallback CPU",
+                    "[OOM Cascade] Échec de la décharge des 2 modèles: "
+                    "%s(%s) — cause: %r — le chunk passera au fallback CPU",
                     type(evict_error).__name__,
                     evict_error,
                     evict_error.__cause__,
                 )
-                # Éviction échouée : pas de retry GPU, retour direct.
+                # NB : le %r manquait pour evict_error.__cause__ — corrigé.
+                # Swap échoué : pas de retry GPU, retour direct.
                 # Le fallback CPU est géré dans transcribe_chunked (Step 4).
                 return [], evicted
             else:
                 evicted = True
-                # Eviction done: retry the same region with the current
-                # chunk size (VRAM freed, no re-split needed).
+                # Recréer Whisper depuis zéro : contexte CUDA neuf + modèle
+                # rechargé seul (la fragmentation mémoire CUDA et les
+                # références mortes du contexte corrompu sont éliminées).
+                if service is not None:
+                    try:
+                        logger.warning(
+                            "[OOM Cascade] Rechargement Whisper seul — "
+                            "contexte CUDA recréé depuis zéro"
+                        )
+                        service._recreate_gpu_model()
+                    except Exception as recreate_error:
+                        logger.error(
+                            "[OOM Cascade] Échec de la recréation Whisper: "
+                            "%s(%s) — cause: %r — le chunk passera au fallback CPU",
+                            type(recreate_error).__name__,
+                            recreate_error,
+                            recreate_error.__cause__,
+                        )
+                        # NB : le %r manquait pour recreate_error.__cause__ —
+                        # corrigé (3 arguments pour 3 placeholders).
+                        return [], evicted
+                # Swap done: retry the same region with the current chunk size
+                # (Whisper seul, ~5 Go disponibles, pas de re-découpage).
                 return [failed_chunk], True
 
         # --- Step 3: unrecoverable at chunk level ---
@@ -490,6 +517,7 @@ class AudioChunker:
         total_duration: float,
         options: Optional[dict] = None,
         reserved_vram_gb: float = 0.0,
+        evict_both_callback: Optional[Callable[[], float]] = None,
         evict_callback: Optional[Callable[[], None]] = None,
     ) -> Tuple[List, object]:
         """
@@ -499,8 +527,9 @@ class AudioChunker:
         1. Reduce batch size (managed by ``BatchSizeManager``, re-read after
            each batch);
         2. Reduce chunk size and re-split the failed region, then retry;
-        3. Evict the co-loaded model (``evict_callback``, keep-both mode) and
-           retry the same region;
+        3. **Swap complet** (keep-both mode) : décharger STT ET TTS
+           (``evict_both_callback``), recréer Whisper depuis zéro et retenter
+           la région avec Whisper SEUL (~5 Go disponibles) ;
         4. Otherwise the region is lost (logged as error, never silent).
 
         Args:
@@ -512,14 +541,27 @@ class AudioChunker:
                 (e.g. XTTS in keep-both mode). Subtracted from the free VRAM
                 before computing the batch size. Defaults to 0.0 (no reservation,
                 swap mode behavior unchanged).
-            evict_callback: Optional synchronous callable invoked when a chunk
-                fails with OOM and the chunk-size reduction is exhausted. It
-                must free VRAM (e.g. unload the co-loaded model via
-                ModelManager). Only meaningful in keep-both mode; None in
-                swap mode (behavior unchanged).
+            evict_both_callback: Optional synchronous callable invoked when a
+                chunk fails with OOM and the chunk-size reduction is exhausted.
+                It must unload BOTH models (STT + TTS) to maximize free VRAM
+                and return the freed VRAM (GB). Only meaningful in keep-both
+                mode; None in swap mode (behavior unchanged).
+            evict_callback: Deprecated legacy parameter (éviction du seul autre
+                modèle). Conservé pour compatibilité ascendante : si
+                ``evict_both_callback`` est absent, il est utilisé comme
+                repli (comportement historique).
 
         Returns: (all_segments, info)
         """
+        # Rétro-compatibilité : l'ancien paramètre evict_callback (éviction du
+        # seul modèle co-chargé) est conservé comme repli quand aucun callback
+        # swap-complet n'est fourni.
+        if evict_both_callback is None and evict_callback is not None:
+            evict_both_callback = evict_callback
+            logger.warning(
+                "[OOM Cascade] Paramètre legacy evict_callback utilisé — "
+                "préférez evict_both_callback (décharge des 2 modèles)"
+            )
         # Check available VRAM and determine batch size
         start_time = time.perf_counter()
         available_vram = get_gpu_vram_gb()
@@ -578,7 +620,7 @@ class AudioChunker:
                 # --- Chunk-level OOM cascade (loop until stable) ---
                 evicted = False
                 retry_queue: List[Chunk] = []
-                # Regions that could not be recovered at chunk level (eviction
+                # Regions that could not be recovered at chunk level (swap
                 # failed or unavailable). They go through the CPU fallback
                 # (Step 4) below instead of being silently lost.
                 unrecoverable_oom_chunks: List[Chunk] = []
@@ -590,8 +632,9 @@ class AudioChunker:
                         audio_path=audio_path,
                         temp_dir=temp_dir,
                         failed_chunk=failed_chunk,
-                        evict_callback=evict_callback,
+                        evict_both_callback=evict_both_callback,
                         evicted=evicted,
+                        service=service,
                     )
                     if retry_chunks:
                         retry_queue.extend(retry_chunks)
@@ -619,62 +662,80 @@ class AudioChunker:
                         detected_language = retry_language
                     all_segments.extend(retry_segments)
 
-                    # BUG 3 fix: si le retry après réduction de chunk est
-                    # encore en OOM et que l'éviction n'a pas eu lieu, on
-                    # déclenche maintenant l'éviction du modèle co-chargé
-                    # (keep-both) puis on re-tente les régions en OOM.
-                    # Auparavant la région était simplement déclarée perdue
-                    # et l'éviction n'était jamais atteinte (le re-découpage
-                    # "réussissait" mais le retry échouait en OOM).
-                    if retry_ooms and not evicted and evict_callback is not None:
+                    # Si le retry après réduction de chunk est encore en OOM
+                    # et que le swap complet n'a pas eu lieu, on déclenche
+                    # maintenant la décharge des 2 modèles (swap complet) puis
+                    # on re-tente les régions en OOM avec Whisper seul.
+                    if retry_ooms and not evicted and evict_both_callback is not None:
                         logger.warning(
                             "[OOM Cascade] Retry toujours en OOM après "
-                            "réduction chunk → éviction du modèle co-chargé"
+                            "réduction chunk → décharge des 2 modèles "
+                            "(swap complet) puis retry avec Whisper seul"
                         )
-                        # Évicter une seule fois (pas par chunk) : la VRAM
+                        # Décharger une seule fois (pas par chunk) : la VRAM
                         # libérée profite à toutes les régions en OOM.
                         try:
-                            evict_callback()
+                            evict_both_callback()
                         except Exception as evict_error:
                             # FIX : afficher le TYPE et la CAUSE. Un message
                             # vide (ex. TimeoutError()) est silencieux et
                             # inutile pour diagnostiquer.
                             logger.error(
-                                "[OOM Cascade] Échec de l'éviction OOM: "
-                                "%s(%s) — cause: %r",
+                                "[OOM Cascade] Échec de la décharge des 2 "
+                                "modèles: %s(%s) — cause: %r",
                                 type(evict_error).__name__,
                                 evict_error,
                                 evict_error.__cause__,
                             )
+                            # NB : le %r manquait pour evict_error.__cause__ —
+                            # corrigé (3 arguments pour 3 placeholders).
                         else:
                             evicted = True
-                            # Retry post-éviction des régions toujours en OOM,
-                            # avec la taille de chunk courante (VRAM libérée).
-                            final_queue = [
-                                c
-                                for c in retry_queue
-                                if c.index in retry_ooms
-                            ]
-                            if final_queue:
-                                logger.info(
-                                    "[OOM Cascade] Retry post-éviction de %d chunk(s)",
-                                    len(final_queue),
+                            # Recréer Whisper depuis zéro (contexte CUDA neuf)
+                            # avant de retenter les régions en OOM.
+                            try:
+                                service._recreate_gpu_model()
+                            except Exception as recreate_error:
+                                logger.error(
+                                    "[OOM Cascade] Échec de la recréation "
+                                    "Whisper après swap: %s(%s) — cause: %r — "
+                                    "les régions passent au fallback CPU",
+                                    type(recreate_error).__name__,
+                                    recreate_error,
+                                    recreate_error.__cause__,
                                 )
-                                evict_segments, evict_language, evict_ooms = (
-                                    self.transcribe_chunks_parallel(
-                                        service, final_queue, max_workers=1, options=options
+                                # NB : le %r manquait pour recreate_error.__cause__
+                                # — 3 arguments pour 3 placeholders (corrigé).
+                            else:
+                                # Retry post-swap des régions toujours en OOM,
+                                # avec la taille de chunk courante (Whisper seul).
+                                final_queue = [
+                                    c
+                                    for c in retry_queue
+                                    if c.index in retry_ooms
+                                ]
+                                if final_queue:
+                                    logger.info(
+                                        "[OOM Cascade] Transcription en cours "
+                                        "avec Whisper seul — retry post-swap de "
+                                        "%d chunk(s)",
+                                        len(final_queue),
                                     )
-                                )
-                                if evict_language != "unknown":
-                                    detected_language = evict_language
-                                all_segments.extend(evict_segments)
-                                if evict_ooms:
-                                    for chunk_index in evict_ooms:
-                                        logger.error(
-                                            "[OOM Cascade] Chunk %d toujours en OOM "
-                                            "après éviction — région perdue",
-                                            chunk_index,
+                                    evict_segments, evict_language, evict_ooms = (
+                                        self.transcribe_chunks_parallel(
+                                            service, final_queue, max_workers=1, options=options
                                         )
+                                    )
+                                    if evict_language != "unknown":
+                                        detected_language = evict_language
+                                    all_segments.extend(evict_segments)
+                                    if evict_ooms:
+                                        for chunk_index in evict_ooms:
+                                            logger.error(
+                                                "[OOM Cascade] Chunk %d toujours en OOM "
+                                                "après swap complet — région perdue",
+                                                chunk_index,
+                                            )
 
                 # --- Step 4: CPU fallback quand l'éviction échoue ou n'existe pas ---
                 # FIX : si des régions sont encore en OOM après que

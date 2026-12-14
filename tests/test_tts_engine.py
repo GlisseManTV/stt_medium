@@ -200,6 +200,70 @@ class TestUnload:
         assert engine.model is None
 
 
+class TestUnloadSync:
+    """Tests pour unload_sync() (version synchrone, callable depuis un worker thread)."""
+
+    def test_unload_sync_frees_model_and_gpu(self):
+        """Test que unload_sync() supprime le modèle et vide le cache GPU."""
+        # Mock de torch.cuda avec GPU disponible pour vérifier la libération VRAM.
+        torch_module = sys.modules["torch"]
+        mock_cuda = MagicMock()
+        mock_cuda.is_available.return_value = True
+        engine = TTSEngine()
+        engine.model = MagicMock()
+        engine._loaded = True
+
+        with patch.object(torch_module, "cuda", mock_cuda):
+            engine.unload_sync()
+
+        assert engine.is_loaded is False
+        assert engine.model is None
+        # VRAM libérée
+        mock_cuda.empty_cache.assert_called_once()
+        mock_cuda.synchronize.assert_called_once()
+
+    def test_unload_sync_when_not_loaded_is_noop(self):
+        """Test qu'un unload_sync() sans modèle chargé ne fait rien."""
+        engine = TTSEngine()
+
+        engine.unload_sync()  # ne doit pas lever d'erreur
+
+        assert engine.is_loaded is False
+        assert engine.model is None
+
+    def test_unload_sync_error_still_clears_state(self):
+        """Test qu'en cas d'erreur pendant unload_sync, l'état est nettoyé."""
+        engine = TTSEngine()
+        engine.model = MagicMock()
+        engine._loaded = True
+
+        with patch("torch.cuda.empty_cache", side_effect=RuntimeError("CUDA error")):
+            engine.unload_sync()
+
+        assert engine.is_loaded is False
+        assert engine.model is None
+
+    def test_unload_sync_is_callable_from_thread(self):
+        """Test que unload_sync() fonctionne depuis un ThreadPoolExecutor (scène OOM réelle)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        torch_module = sys.modules["torch"]
+        mock_cuda = MagicMock()
+        mock_cuda.is_available.return_value = True
+        engine = TTSEngine()
+        engine.model = MagicMock()
+        engine._loaded = True
+
+        with patch.object(torch_module, "cuda", mock_cuda):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(engine.unload_sync)
+                # Ne doit pas lever d'exception
+                future.result(timeout=5)
+
+        assert engine.is_loaded is False
+        assert engine.model is None
+
+
 class TestSynthesize:
     """Tests pour synthesize()."""
 
