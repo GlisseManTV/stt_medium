@@ -161,6 +161,182 @@ def reset_cuda_context() -> None:
             logger.warning("[CUDA] reset_cuda_context a échoué: %s", e)
 
 
+# ---------------------------------------------------------------------------
+# Circuit breaker CUDA (RC3)
+# ---------------------------------------------------------------------------
+# Après un OOM dur, le contexte CUDA peut rester corrompu : chaque recréation
+# du modèle échoue alors et relance une nouvelle tentative, en boucle (~5 s),
+# jusqu'à tuer définitivement le TTS (déchargé puis jamais rechargé). Ce
+# compteur d'échecs consécutifs "dégrade" le GPU : les recréations sont
+# refusées pendant un backoff exponentiel (10 s → 5 min), le temps que le
+# contexte se rétablisse. Le fallback CPU reste disponible pendant ce temps.
+
+
+def _env_float(name: str, default: float) -> float:
+    """Lit une variable d'environnement en float avec valeur par défaut sûre."""
+    try:
+        value = os.environ.get(name)
+        return float(value) if value not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    """Lit une variable d'environnement en int avec valeur par défaut sûre."""
+    try:
+        value = os.environ.get(name)
+        return int(value) if value not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+
+class GPUCircuitBreaker:
+    """Circuit breaker pour les échecs CUDA consécutifs (contexte corrompu / OOM).
+
+    Comportement :
+    - ``record_failure()`` : incrémente le compteur d'échecs consécutifs.
+      Au seuil (``CUDA_RECOVERY_MAX_FAILURES``, défaut 3), bascule en état
+      "GPU dégradé" et calcule un backoff exponentiel
+      (``CUDA_RECOVERY_BACKOFF_BASE``, défaut 10 s ; plafond
+      ``CUDA_RECOVERY_BACKOFF_MAX``, défaut 300 s).
+    - ``allow_recreation()`` : retourne False pendant le backoff — la
+      recréation du modèle est alors refusée (la requête échoue rapidement
+      et le fallback CPU existant prend le relais).
+    - ``record_success()`` : après ``CUDA_RECOVERY_SUCCESS_RESET``
+      réussites consécutives (défaut 20), ou après un rechargement réussi
+      explicite (``reset()``), le compteur est remis à zéro et l'état
+      redevient sain.
+    """
+
+    def __init__(
+        self,
+        max_failures: Optional[int] = None,
+        backoff_base: Optional[float] = None,
+        backoff_max: Optional[float] = None,
+        success_reset: Optional[int] = None,
+    ):
+        self.max_failures = max_failures or _env_int("CUDA_RECOVERY_MAX_FAILURES", 3)
+        self.backoff_base = backoff_base if backoff_base is not None else _env_float(
+            "CUDA_RECOVERY_BACKOFF_BASE", 10.0
+        )
+        self.backoff_max = backoff_max if backoff_max is not None else _env_float(
+            "CUDA_RECOVERY_BACKOFF_MAX", 300.0
+        )
+        self.success_reset = success_reset or _env_int(
+            "CUDA_RECOVERY_SUCCESS_RESET", 20
+        )
+        # RLock (ré-entrant) : ``record_success()`` détient déjà le verrou
+        # quand il appelle ``reset()`` (qui le reacquiert). Un ``Lock``
+        # normal provoquerait un auto-deadlock dès que le seuil de réussites
+        # est atteint en état dégradé.
+        self._lock = threading.RLock()
+        self._consecutive_failures = 0
+        self._consecutive_successes = 0
+        self._degraded = False
+        self._backoff_until = 0.0
+        self._backoff_step = 0
+
+    def record_failure(self) -> float:
+        """Enregistre un échec CUDA (OOM / contexte corrompu).
+
+        Returns:
+            Le backoff en cours (secondes) s'il vient d'être déclenché,
+            0.0 sinon.
+        """
+        with self._lock:
+            self._consecutive_failures += 1
+            self._consecutive_successes = 0
+            if self._consecutive_failures >= self.max_failures:
+                self._degraded = True
+                backoff = min(
+                    self.backoff_base * (2 ** self._backoff_step),
+                    self.backoff_max,
+                )
+                self._backoff_step += 1
+                self._backoff_until = time.monotonic() + backoff
+                logger.warning(
+                    "[CUDA] Circuit breaker : %d échec(s) CUDA consécutif(s) — "
+                    "GPU dégradé, recréations refusées pendant %.0fs "
+                    "(le fallback CPU reste disponible)",
+                    self._consecutive_failures,
+                    backoff,
+                )
+                return backoff
+            return 0.0
+
+    def allow_recreation(self) -> bool:
+        """Retourne True si une recréation de modèle est autorisée.
+
+        False pendant le backoff du circuit breaker ("GPU dégradé") : la
+        requête doit échouer rapidement plutôt que de boucler sur un contexte
+        corrompu.
+        """
+        with self._lock:
+            if not self._degraded:
+                return True
+            if time.monotonic() >= self._backoff_until:
+                # Fin du backoff : on relâche l'état dégradé, une tentative
+                # de recréation est autorisée (si elle échoue de nouveau, le
+                # backoff sera doublé).
+                self._degraded = False
+                self._consecutive_failures = 0
+                self._backoff_step = 0
+                logger.info(
+                    "[CUDA] Circuit breaker : backoff écoulé — nouvelle "
+                    "tentative de recréation autorisée"
+                )
+            return not self._degraded
+
+    def record_success(self) -> None:
+        """Enregistre une réussite : remise à zéro après N réussites."""
+        with self._lock:
+            self._consecutive_successes += 1
+            if (
+                self._consecutive_successes >= self.success_reset
+                and (self._consecutive_failures > 0 or self._degraded)
+            ):
+                logger.info(
+                    "[CUDA] Circuit breaker : %d réussites consécutives — "
+                    "état GPU sain, compteur remis à zéro",
+                    self._consecutive_successes,
+                )
+                self.reset()
+
+    def reset(self) -> None:
+        """Remet le compteur à zéro (rechargement réussi, GPU rétabli)."""
+        with self._lock:
+            if self._consecutive_failures > 0 or self._degraded:
+                logger.info("[CUDA] Circuit breaker : remise à zéro (GPU rétabli)")
+            self._consecutive_failures = 0
+            self._consecutive_successes = 0
+            self._degraded = False
+            self._backoff_until = 0.0
+            self._backoff_step = 0
+
+    @property
+    def is_degraded(self) -> bool:
+        """True si le GPU est actuellement en état dégradé (backoff en cours)."""
+        with self._lock:
+            if self._degraded and time.monotonic() >= self._backoff_until:
+                return False
+            return self._degraded
+
+    @property
+    def consecutive_failures(self) -> int:
+        """Nombre d'échecs CUDA consécutifs actuels."""
+        with self._lock:
+            return self._consecutive_failures
+
+
+# Breaker global du processus (une seule contexte CUDA par processus).
+_cuda_circuit_breaker = GPUCircuitBreaker()
+
+
+def get_cuda_circuit_breaker() -> GPUCircuitBreaker:
+    """Retourne le circuit breaker CUDA global du processus."""
+    return _cuda_circuit_breaker
+
+
 class GPUMemoryMonitor:
     """Monitor GPU memory usage peak during transcription."""
 

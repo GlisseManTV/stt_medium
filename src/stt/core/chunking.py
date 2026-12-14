@@ -2,14 +2,15 @@
 
 import os
 import tempfile
+import threading
 import time
 import logging
 from typing import List, Tuple, Optional, NamedTuple, Callable, Dict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 
 from ..config import config
 from ..utils.audio import split_audio_chunk
-from .memory import clear_gpu_memory, get_gpu_vram_gb
+from .memory import clear_gpu_memory, get_gpu_vram_gb, is_cuda_context_corrupted
 from .transcription import ChunkOOMError, TranscriptionService
 
 # Logger configuration
@@ -295,41 +296,98 @@ class AudioChunker:
 
         logger.info(f"[Batch] Starting parallel transcription with {max_workers} workers for {len(chunks)} chunks")
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # Submit all chunks for processing
-            future_to_chunk = {
-                executor.submit(
-                    self._transcribe_single_chunk, service, chunk, options
-                ): chunk
-                for chunk in chunks
-            }
+        # RC3 fix (anti-tempête) : dès qu'un chunk lève une erreur de contexte
+        # CUDA corrompu, on cesse de soumettre les chunks suivants en parallèle
+        # (N workers recréant le modèle en boucle = tempête de recréations) et
+        # les chunks restants sont traités en séquentiel (max_workers=1).
+        corrupted_detected = threading.Event()
+        corrupted_logged = False
 
-            # Process results as they complete
-            for future in as_completed(future_to_chunk):
-                chunk = future_to_chunk[future]
-                segments, chunk_info, error = future.result()
+        def _consume_result(future, chunk) -> None:
+            """Traite le résultat d'un future et alimente les accumulateurs."""
+            nonlocal detected_language
+            segments, chunk_info, error = future.result()
 
-                if error is None:
-                    # Store language from first chunk
-                    if chunk.index == 0 and chunk_info:
-                        detected_language = chunk_info.language
-                    
-                    all_segments.extend(segments)
+            if error is None:
+                # Store language from first chunk
+                if chunk.index == 0 and chunk_info:
+                    detected_language = chunk_info.language
+
+                all_segments.extend(segments)
+            else:
+                if is_cuda_context_corrupted(error):
+                    corrupted_detected.set()
+
+                error_text = str(error).lower()
+                is_oom_like = (
+                    "out of memory" in error_text
+                    or "cuda" in error_text
+                    or "oom" in error_text
+                )
+                if isinstance(error, ChunkOOMError) or is_oom_like:
+                    oom_by_chunk_index[chunk.index] = error
+                    # Reduce batch size for future batches (kept for
+                    # backward compatibility: any OOM-like error reduces
+                    # the batch size, not just typed ChunkOOMError).
+                    self.batch_size_manager.reduce_on_oom()
                 else:
-                    error_text = str(error).lower()
-                    is_oom_like = (
-                        "out of memory" in error_text
-                        or "cuda" in error_text
-                        or "oom" in error_text
+                    logger.error(f"[ERROR] Chunk {chunk.index + 1} failed with error: {error}")
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            # Soumission progressive : au départ uniquement le premier lot
+            # (max_workers chunks) pour laisser la détection du contexte
+            # corrompu précéder la soumission des chunks suivants.
+            future_to_chunk = {}
+            chunks_iter = iter(chunks)
+            for chunk in chunks_iter:
+                future = executor.submit(
+                    self._transcribe_single_chunk, service, chunk, options
+                )
+                future_to_chunk[future] = chunk
+                if len(future_to_chunk) >= max_workers:
+                    break
+
+            # Attendre que des futures se terminent, en consommant les
+            # résultats au fur et à mesure.
+            while future_to_chunk:
+                done, _ = wait(list(future_to_chunk.keys()), return_when="FIRST_COMPLETED")
+                for future in done:
+                    _consume_result(future, future_to_chunk[future])
+                    future_to_chunk.pop(future)
+
+                if corrupted_detected.is_set():
+                    if not corrupted_logged:
+                        logger.warning(
+                            "[Batch] Contexte CUDA corrompu détecté — passage en "
+                            "traitement séquentiel (max_workers=1) pour éviter "
+                            "la tempête de recréations du modèle"
+                        )
+                        corrupted_logged = True
+                    break
+
+            # Phase séquentielle : chunks restants soumis un par un.
+            for chunk in chunks_iter:
+                if corrupted_detected.is_set():
+                    # Contexte toujours corrompu : les chunks suivants
+                    # échoueraient en boucle. On les laisse à la cascade OOM
+                    # (le chunker ré-essaiera après récupération du contexte).
+                    remaining = sum(1 for _ in chunks_iter) + 1
+                    logger.warning(
+                        "[Batch] Contexte CUDA corrompu persistant — %d chunk(s) "
+                        "restant(s) délégué(s) à la cascade OOM",
+                        remaining,
                     )
-                    if isinstance(error, ChunkOOMError) or is_oom_like:
-                        oom_by_chunk_index[chunk.index] = error
-                        # Reduce batch size for future batches (kept for
-                        # backward compatibility: any OOM-like error reduces
-                        # the batch size, not just typed ChunkOOMError).
-                        self.batch_size_manager.reduce_on_oom()
-                    else:
-                        logger.error(f"[ERROR] Chunk {chunk.index + 1} failed with error: {error}")
+                    break
+                future = executor.submit(
+                    self._transcribe_single_chunk, service, chunk, options
+                )
+                _consume_result(future, chunk)
+                if corrupted_detected.is_set():
+                    logger.warning(
+                        "[Batch] Contexte CUDA corrompu détecté en mode "
+                        "séquentiel — chunks restants délégués à la cascade OOM"
+                    )
+                    break
 
         # Clear GPU memory after batch processing
         clear_gpu_memory()

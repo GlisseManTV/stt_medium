@@ -17,15 +17,52 @@ KEEP_BOTH_VRAM_MARGIN_GB = 1.0
 
 
 def _vram_gb() -> tuple:
-    """Return (free_gb, total_gb) of GPU VRAM, or (0, 0) if unavailable."""
+    """Return (free_gb, total_gb) of GPU VRAM.
+
+    RC4 fix : retourne explicitement ``(None, None)`` quand la mesure est
+    indisponible (pas de CUDA, driver/``mem_get_info`` en erreur) au lieu de
+    ``(0.0, 0.0)`` qui était ambigu (0 Go réel vs. mesure impossible). Un
+    WARNING clair est loggé dans ce cas. Les appelants doivent traiter
+    ``None`` comme "information indisponible" et non comme "0 Go".
+
+    Returns:
+        (free_gb, total_gb) arrondis au centième de Go, ou (None, None) si la
+        mesure n'est pas disponible.
+    """
     try:
         import torch
         if torch.cuda.is_available():
             free, total = torch.cuda.mem_get_info(0)
             return round(free / (1024 ** 3), 2), round(total / (1024 ** 3), 2)
-    except Exception:
-        pass
-    return 0.0, 0.0
+        logger.warning("[MANAGER] Mesure VRAM indisponible: pas de CUDA détecté")
+    except Exception as e:
+        logger.warning(
+            "[MANAGER] Mesure VRAM indisponible (mem_get_info en erreur): %s", e
+        )
+    return None, None
+
+
+def _free_vram_after_release(attempts: int = 3, delay_s: float = 0.2) -> Optional[float]:
+    """Lit la VRAM libre après un ``synchronize()``, avec brève attente.
+
+    RC4 fix : la libération mémoire par le driver est asynchrone — lire la
+    VRAM immédiatement après ``empty_cache()``/``synchronize()`` peut renvoyer
+    une valeur trompeuse ("libre: 0.02 Go"). On tente donc jusqu'à 3 lectures
+    espacées de 200 ms, en retenant la première valeur non nulle (la VRAM libre
+    croît au fil de la libération driver). Retourne ``None`` si la mesure est
+    indisponible.
+    """
+    last: Optional[float] = None
+    for attempt in range(max(1, attempts)):
+        free, _ = _vram_gb()
+        if free is None:
+            return None
+        last = free
+        if free > 0.0:
+            return free
+        if attempt < attempts - 1:
+            time.sleep(delay_s)
+    return last
 
 
 class ModelType(Enum):
@@ -261,15 +298,16 @@ class ModelManager:
 
                 free_gb, _ = _vram_gb()
                 logger.info(
-                    "[MANAGER] %s chargé — VRAM libre: %.2f Go",
+                    "[MANAGER] %s chargé — VRAM libre: %s Go",
                     model_type.value,
-                    free_gb,
+                    "n/d" if free_gb is None else f"{free_gb:.2f}",
                 )
 
+            _free_after, _ = _vram_gb()
             logger.info(
                 "[MANAGER] Les 2 modèles sont actifs, swap désactivé — "
-                "VRAM libre: %.2f Go",
-                _vram_gb()[0],
+                "VRAM libre: %s Go",
+                "n/d" if _free_after is None else f"{_free_after:.2f}",
             )
             return True
         except Exception as e:
@@ -307,7 +345,9 @@ class ModelManager:
             margin = 1.0  # Fallback to default
         
         free_gb, total_gb = _vram_gb()
-        if total_gb <= 0:
+        # RC4 fix : ``None`` signifie "mesure indisponible" (et non "0 Go") —
+        # on ne bloque jamais un chargement sur une information manquante.
+        if free_gb is None or total_gb is None or total_gb <= 0:
             # VRAM info unavailable (no CUDA / torch error): don't block.
             logger.warning(
                 "[MANAGER] Information VRAM indisponible pour %s — "
@@ -422,9 +462,11 @@ class ModelManager:
             if self.current_model is not None:
                 await self.unload_current_model()
 
-                # Give CUDA a moment to release memory, then check free VRAM.
-                free_gb, _ = _vram_gb()
-                if free_gb > 0 and free_gb < 1.5:
+                # Give CUDA a moment to release memory (RC4 : la libération
+                # driver est asynchrone — attente de 3 x 200 ms), then check
+                # free VRAM. None = mesure indisponible : ne pas bloquer.
+                free_gb = _free_vram_after_release()
+                if free_gb is not None and free_gb < 1.5:
                     logger.warning(
                         "[MANAGER] VRAM libre faible après déchargement: %.2f Go — "
                         "nouveau chargement %s risque un OOM",
@@ -433,7 +475,8 @@ class ModelManager:
                     )
                 else:
                     logger.info(
-                        "[MANAGER] VRAM libre après déchargement: %.2f Go", free_gb
+                        "[MANAGER] VRAM libre après déchargement: %s Go",
+                        "n/d" if free_gb is None else f"{free_gb:.2f}",
                     )
 
             # Load the new model
@@ -452,9 +495,9 @@ class ModelManager:
             
             free_gb, _ = _vram_gb()
             logger.info(
-                "[MANAGER] Swap terminé: %s chargé — VRAM libre: %.2f Go",
+                "[MANAGER] Swap terminé: %s chargé — VRAM libre: %s Go",
                 model_type.value,
-                free_gb,
+                "n/d" if free_gb is None else f"{free_gb:.2f}",
             )
             return self.loaded_model
 
@@ -483,11 +526,11 @@ class ModelManager:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
-                free_gb, _ = _vram_gb()
+                free_gb = _free_vram_after_release()
                 logger.info(
-                    "[MANAGER] %s déchargé — VRAM GPU: libre=%.2f Go",
+                    "[MANAGER] %s déchargé — VRAM GPU: libre=%s Go",
                     unloaded,
-                    free_gb,
+                    "n/d" if free_gb is None else f"{free_gb:.2f}",
                 )
         except Exception as e:
             logger.warning("[MANAGER] Échec du nettoyage GPU: %s", e)
@@ -505,10 +548,10 @@ class ModelManager:
         start_time = time.perf_counter()
         free_gb, total_gb = _vram_gb()
         logger.info(
-            "[MANAGER] Chargement %s — VRAM GPU: libre=%.2f Go / totale=%.2f Go",
+            "[MANAGER] Chargement %s — VRAM GPU: libre=%s Go / totale=%s Go",
             model_type.value,
-            free_gb,
-            total_gb,
+            "n/d" if free_gb is None else f"{free_gb:.2f}",
+            "n/d" if total_gb is None else f"{total_gb:.2f}",
         )
         
         try:
@@ -518,13 +561,17 @@ class ModelManager:
             self.loaded_model = engine
             elapsed = time.perf_counter() - start_time
             free_gb_after, _ = _vram_gb()
-            used_gb = round(total_gb - free_gb_after, 2) if total_gb > 0 else 0.0
+            used_gb = (
+                round(total_gb - free_gb_after, 2)
+                if total_gb and free_gb_after is not None
+                else None
+            )
             logger.info(
-                "[MANAGER] %s chargé en %.1fs — VRAM utilisée: ~%.2f Go (libre=%.2f Go)",
+                "[MANAGER] %s chargé en %.1fs — VRAM utilisée: ~%s Go (libre=%s Go)",
                 model_type.value,
                 elapsed,
-                used_gb,
-                free_gb_after,
+                "n/d" if used_gb is None else f"{used_gb:.2f}",
+                "n/d" if free_gb_after is None else f"{free_gb_after:.2f}",
             )
         except Exception as e:
             elapsed = time.perf_counter() - start_time
@@ -546,8 +593,14 @@ class ModelManager:
             return False
         return self.oom_eviction and self.keep_both and len(self.loaded_models) > 1
 
-    async def _evict_model(self, model_type: ModelType) -> float:
-        """Unload a model and free the GPU cache. Returns free VRAM (GB)."""
+    async def _evict_model(self, model_type: ModelType) -> Optional[float]:
+        """Unload a model and free the GPU cache. Returns free VRAM (GB).
+
+        RC4 fix : après ``synchronize()``, la libération driver est
+        asynchrone — on attend brièvement (3 x 200 ms) avant de lire la VRAM
+        pour éviter le log trompeur "libre: 0.02 Go". Retourne ``None`` quand
+        la mesure est indisponible.
+        """
         engine = self._get_engine(model_type)
         if engine is not None and hasattr(engine, "unload"):
             try:
@@ -572,7 +625,7 @@ class ModelManager:
         except Exception as e:
             logger.warning("[MANAGER] Échec du nettoyage GPU: %s", e)
 
-        return _vram_gb()[0]
+        return _free_vram_after_release()
 
     async def evict_both_for_stt(self) -> float:
         """Décharge STT ET TTS pour libérer un maximum de VRAM (mode swap).
@@ -647,15 +700,28 @@ class ModelManager:
             if model_type not in self.evicted_models:
                 self.evicted_models.append(model_type)
 
-        free_after, _ = _vram_gb()
+        free_after = _free_vram_after_release()
+        def _fmt(v):
+            return "n/d" if v is None else f"{v:.2f}"
+
+        _delta = (
+            "n/d"
+            if free_after is None or free_before is None
+            else f"{free_after - free_before:.2f}"
+        )
         logger.warning(
-            "[OOM Cascade] STT déchargé, TTS déchargé — VRAM libre: %.2f Go "
-            "(libre avant: %.2f, libéré: %.2f Go)",
-            free_after,
-            free_before,
-            free_after - free_before,
+            "[OOM Cascade] STT déchargé, TTS déchargé — VRAM libre: %s Go "
+            "(libre avant: %s, libéré: %s Go)",
+            _fmt(free_after),
+            _fmt(free_before),
+            _delta,
         )
         return free_after
+
+    # RC5 fix : délais (secondes) des tentatives de rechargement TTS après un
+    # échec (3 tentatives au total, backoff croissant). Surchargeable via
+    # TTS_RELOAD_RETRY_DELAYS (ex. "30,120").
+    TTS_RELOAD_RETRY_DELAYS: list = [30.0, 120.0]
 
     async def reload_tts_background(self) -> bool:
         """Recharge TTS en arrière-plan (fire-and-forget, ne bloque pas la réponse).
@@ -710,29 +776,120 @@ class ModelManager:
         return True
 
     async def _reload_tts_task(self):
-        """Coroutine de rechargement TTS en arrière-plan (best-effort)."""
+        """Coroutine de rechargement TTS en arrière-plan (best-effort).
+
+        RC5 fix : au lieu d'un seul échec définitif, le rechargement est
+        reprogrammé jusqu'à 3 tentatives espacées (30 s puis 2 min, via le
+        même mécanisme de scheduling que ``routes._schedule_tts_reload``).
+        ``_reload_evicted_model`` retourne True/False ; en cas d'échec, le
+        modèle reste dans ``evicted_models`` et une nouvelle tentative est
+        planifiée. Chaque tentative est loggée.
+        """
+        attempt = getattr(self, "_tts_reload_attempt", 0) + 1
+        self._tts_reload_attempt = attempt
         try:
-            # _reload_evicted_model logue déjà "[MANAGER] tts rechargé ..."
-            await self._reload_evicted_model(ModelType.TTS)
-            if ModelType.TTS in self.loaded_models:
+            # _reload_evicted_model logue déjà l'échec éventuel.
+            reloaded = await self._reload_evicted_model(ModelType.TTS, attempt=attempt)
+            if reloaded or ModelType.TTS in self.loaded_models:
+                self._tts_reload_attempt = 0
                 free_gb, _ = _vram_gb()
                 logger.info(
-                    "[MANAGER] TTS rechargé — VRAM libre: %.2f Go", free_gb
+                    "[MANAGER] TTS rechargé (tentative %d) — VRAM libre: %s Go",
+                    attempt,
+                    "n/d" if free_gb is None else f"{free_gb:.2f}",
                 )
+                return
+            # Échec : reprogrammer une tentative si le backoff n'est pas épuisé.
+            self._schedule_tts_reload_retry()
         except Exception as e:
             logger.warning(
-                "[MANAGER] Échec du rechargement TTS en arrière-plan: %s", e
+                "[MANAGER] Échec du rechargement TTS en arrière-plan (tentative %d): %s",
+                attempt,
+                e,
             )
+            self._schedule_tts_reload_retry()
 
-    async def _reload_evicted_model(self, model_type: ModelType):
+    def _schedule_tts_reload_retry(self) -> None:
+        """Reprogramme une tentative de rechargement TTS avec backoff (RC5).
+
+        Délais configurables via ``TTS_RELOAD_RETRY_DELAYS`` (ex. "30,120",
+        défaut 30 s puis 2 min). Utilise le mécanisme de scheduling existant
+        (``asyncio.call_later`` sur la boucle en cours, sinon thread dédié).
+        """
+        delays = self.TTS_RELOAD_RETRY_DELAYS
+        attempt = getattr(self, "_tts_reload_attempt", 1)
+        if attempt > len(delays):
+            logger.warning(
+                "[MANAGER] TTS non rechargé après %d tentatives — sera chargé "
+                "à la demande",
+                attempt - 1,
+            )
+            self._tts_reload_attempt = 0
+            return
+
+        delay = delays[attempt - 1]
+        logger.info(
+            "[MANAGER] Nouvelle tentative de rechargement TTS dans %.0fs "
+            "(tentative %d/%d)",
+            delay,
+            attempt + 1,
+            len(delays) + 1,
+        )
+
+        try:
+            loop = asyncio.get_running_loop()
+            handle = loop.call_later(delay, lambda: self._spawn_tts_reload())
+            self._background_tasks.add(handle)
+        except RuntimeError:
+            # Pas de boucle en cours : thread dédié avec attente.
+            import threading
+
+            def _run():
+                time.sleep(delay)
+                try:
+                    asyncio.run(self._reload_tts_task())
+                except Exception as e:
+                    logger.warning(
+                        "[MANAGER] Échec du rechargement TTS différé: %s", e
+                    )
+
+            threading.Thread(target=_run, name="tts-reload-retry", daemon=True).start()
+
+    def _spawn_tts_reload(self) -> None:
+        """Déclenche une tentative de rechargement TTS (call_later, RC5)."""
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self._reload_tts_task())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+        except RuntimeError:
+            import threading
+
+            threading.Thread(
+                target=lambda: asyncio.run(self._reload_tts_task()),
+                name="tts-reload-retry",
+                daemon=True,
+            ).start()
+
+    async def _reload_evicted_model(
+        self, model_type: ModelType, attempt: int = 1
+    ) -> bool:
         """Try to reload a model evicted by OOM eviction, if VRAM allows it.
 
-        Best-effort: any failure is logged and ignored — the model stays
-        unloaded and will be reloaded on demand by the next request/swap.
+        RC5 fix : retourne True si le rechargement a réussi, False sinon. À
+        chaque transition, les ensembles ``evicted_models``/``loaded_models``
+        sont réconciliés (retrait de ``evicted_models`` au succès, remise en
+        cas d'échec). Best-effort : aucun échec n'est propagé — le modèle sera
+        rechargé à la demande ou reprogrammé (TTS via
+        ``_schedule_tts_reload_retry``).
+
+        Returns:
+            True si le modèle est rechargé et présent dans
+            ``loaded_models``, False sinon.
         """
         engine = self._get_engine(model_type)
         if engine is None:
-            return
+            return False
 
         try:
             margin = float(os.getenv("KEEP_BOTH_VRAM_MARGIN_GB", "1.0"))
@@ -741,33 +898,50 @@ class ModelManager:
 
         required = MODEL_VRAM_ESTIMATE_GB.get(model_type, 0.0) + margin
         free_gb, total_gb = _vram_gb()
-        if total_gb > 0 and free_gb < required:
+        # RC4 fix : une mesure VRAM indisponible (None) ne doit jamais bloquer
+        # un rechargement — on tente le chargement quand même.
+        if total_gb is not None and free_gb is not None and total_gb > 0 and free_gb < required:
             logger.warning(
-                "[MANAGER] %s non rechargé (VRAM insuffisante: libre=%.2f Go, "
-                "requis=%.2f Go) — sera chargé à la demande",
+                "[MANAGER] %s non rechargé (tentative %d, VRAM insuffisante: "
+                "libre=%.2f Go, requis=%.2f Go) — sera chargé à la demande",
                 model_type.value,
+                attempt,
                 free_gb,
                 required,
             )
-            return
+            # Réconciliation : le modèle reste dans evicted_models.
+            if model_type not in self.evicted_models:
+                self.evicted_models.append(model_type)
+            return False
 
         try:
             await self.load_model(model_type)
             self.loaded_models.add(model_type)
+            # Réconciliation des ensembles au succès.
             if model_type in self.evicted_models:
                 self.evicted_models.remove(model_type)
             free_gb_after, _ = _vram_gb()
             logger.info(
-                "[MANAGER] %s rechargé après requête (libre: %.2f Go)",
+                "[MANAGER] %s rechargé après requête (tentative %d, libre: %s Go)",
                 model_type.value,
-                free_gb_after,
+                attempt,
+                "n/d" if free_gb_after is None else f"{free_gb_after:.2f}",
             )
+            return True
         except Exception as e:
             logger.warning(
-                "[MANAGER] Échec du rechargement de %s après éviction OOM: %s",
+                "[MANAGER] Échec du rechargement de %s après éviction OOM "
+                "(tentative %d): %s",
                 model_type.value,
+                attempt,
                 e,
             )
+            # Réconciliation : le modèle reste dans evicted_models (déjà le cas
+            # s'il y a été ajouté ; on s'assure qu'il n'est pas dans loaded).
+            self.loaded_models.discard(model_type)
+            if model_type not in self.evicted_models:
+                self.evicted_models.append(model_type)
+            return False
 
     async def _run_with_oom_eviction(
         self,
@@ -793,19 +967,19 @@ class ModelManager:
                 free_before, _ = _vram_gb()
                 logger.warning(
                     "[MANAGER] OOM détecté sur %s — déchargement de %s "
-                    "(libre avant: %.2f Go)",
+                    "(libre avant: %s Go)",
                     model_type.value,
                     other.value,
-                    free_before,
+                    "n/d" if free_before is None else f"{free_before:.2f}",
                 )
                 free_after = await self._evict_model(other)
                 if other not in self.evicted_models:
                     self.evicted_models.append(other)
                 local_evicted.append(other)
                 logger.warning(
-                    "[MANAGER] %s déchargé — VRAM libre: %.2f Go — retry %s",
+                    "[MANAGER] %s déchargé — VRAM libre: %s Go — retry %s",
                     other.value,
-                    free_after,
+                    "n/d" if free_after is None else f"{free_after:.2f}",
                     model_type.value,
                 )
                 # Single retry only — a second OOM is propagated as-is.
@@ -816,12 +990,13 @@ class ModelManager:
             return result
         except Exception as e:
             if _is_cuda_oom(e):
+                _persist_free, _ = _vram_gb()
                 logger.error(
                     "[MANAGER] OOM persistant sur %s après éviction de %s "
-                    "(libre: %.2f Go) — erreur propagée",
+                    "(libre: %s Go) — erreur propagée",
                     model_type.value,
                     other.value,
-                    _vram_gb()[0],
+                    "n/d" if _persist_free is None else f"{_persist_free:.2f}",
                 )
             raise
         finally:

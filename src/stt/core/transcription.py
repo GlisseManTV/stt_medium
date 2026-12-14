@@ -1,5 +1,6 @@
 """Transcription logic with OOM management and CUDA cascade recovery."""
 
+import gc
 import threading
 from typing import List, Tuple, Optional, TYPE_CHECKING
 
@@ -9,6 +10,7 @@ from ..config import config
 from .memory import (
     clear_gpu_memory,
     get_gpu_vram_gb,
+    get_cuda_circuit_breaker,
     is_cuda_context_corrupted,
     is_cuda_oom,
     reset_cuda_context,
@@ -116,25 +118,25 @@ class TranscriptionService:
     def _recreate_gpu_model(self) -> None:
         """Re-create the GPU Whisper model after a corrupted CUDA context.
 
+        RC3 fix (circuit breaker) : avant toute recréation, on interroge le
+        circuit breaker CUDA global. S'il est en état "GPU dégradé" (backoff
+        exponentiel après 3 échecs consécutifs), la recréation est refusée
+        immédiatement via ``ChunkOOMError`` : la requête échoue rapidement et
+        le fallback CPU existant prend le relais, au lieu de boucler toutes
+        les ~5 s sur un contexte corrompu.
+
         After a hard CUDA error (OOM), the context may be left broken and any
         subsequent GPU call fails with ``invalid device ordinal``. The model
         must be rebuilt (fresh CUDA context) — ``empty_cache()`` alone is not
         enough. The previous model reference is dropped so VRAM can be freed.
-
-        BUG 1 fix: previously, if ``WhisperModel(...)`` itself failed (GPU still
-        corrupted), the exception propagated and ``self.model`` was left in a
-        deleted state — the next ``self.model.transcribe(...)`` then raised
-        ``AttributeError: 'TranscriptionService' object has no attribute
-        'model'`` (the observed prod error). The model reference is now cleared
-        to ``None`` FIRST (never ``del``), and a failed re-creation raises a
-        typed ``ChunkOOMError`` so the chunker cascade can react (eviction /
-        CPU fallback) instead of hitting a missing attribute.
-
-        BUG 2 fix: when multiple parallel workers retry recovered chunks after
-        a successful re-creation, they must all use the NEW model. A lock
-        guarantees that ``self.model`` is never observed as ``None`` by
-        concurrent transcribers during the rebuild window.
         """
+        breaker = get_cuda_circuit_breaker()
+        if not breaker.allow_recreation():
+            raise ChunkOOMError(
+                "GPU dégradé — recréation refusée pendant le backoff du "
+                "circuit breaker CUDA (échecs consécutifs répétés)",
+            )
+
         logger_name = "src.stt.core.transcription"
         import logging
 
@@ -145,10 +147,17 @@ class TranscriptionService:
         )
 
         with self._model_lock:
-            # Hold the lock while rebuilding so concurrent workers block
-            # instead of reading a transient ``None`` model reference.
-            # The old model stays assigned until the new one is ready, then
-            # it is atomically replaced (single attribute assignment).
+            # RC2 fix: l'ANCIEN modèle doit être libéré AVANT de créer le
+            # nouveau. Sans cela, les deux modèles coexistent pendant la
+            # fenêtre de chargement (~1,8 Go en double sur un GPU 8 Go déjà
+            # saturé) → OOM garanti en cascade. On coupe d'abord la référence
+            # (``self.model = None``), on supprime la référence locale puis on
+            # force le GC, pour rendre la VRAM au driver avant la nouvelle
+            # allocation.
+            old_model = self.model
+            self.model = None
+            del old_model
+            gc.collect()
             reset_cuda_context()
             try:
                 new_model = WhisperModel(
@@ -158,19 +167,25 @@ class TranscriptionService:
                     download_root=config.whisper_model_dir,
                 )
             except Exception as e:
-                # Re-creation failed (GPU context still corrupted): clear the
-                # reference so the next access fails cleanly, and raise a typed
-                # error so the chunker cascade can escalate (eviction / CPU).
-                self.model = None
+                # Re-creation failed (GPU context still corrupted): le
+                # compteur du circuit breaker est incrémenté ; au seuil, les
+                # tentatives suivantes seront refusées avec backoff. La
+                # référence est déjà ``None`` (ancien modèle libéré), donc le
+                # prochain accès échoue proprement, et l'erreur typée permet à
+                # la cascade du chunker d'escalader (éviction / CPU).
+                breaker.record_failure()
                 raise ChunkOOMError(
                     "Échec de la recréation du modèle Whisper après "
                     "contexte CUDA corrompu",
                     cause=e,
                 ) from e
 
-            # Atomic swap: the new model replaces the old one in a single
-            # assignment, so parallel workers never see ``None`` on success.
+            # Atomic swap: the new model replaces ``None`` in a single
+            # assignment. Les workers concurrents restent bloqués sur le lock
+            # pendant la fenêtre de recréation, donc aucun ne voit ``None``.
             self.model = new_model
+            # Rechargement réussi → le GPU est reparti sur un contexte neuf.
+            breaker.reset()
 
             try:
                 free_vram_gb = get_gpu_vram_gb()
@@ -223,9 +238,15 @@ class TranscriptionService:
         # Attempt 1..N-1: GPU attempts. Final attempt: CPU fallback (if enabled).
         gpu_attempts = max(1, config.max_retries - 1)
 
+        breaker = get_cuda_circuit_breaker()
+
         for attempt in range(gpu_attempts):
             try:
-                return self._run_gpu_transcription(audio_path, options)
+                result = self._run_gpu_transcription(audio_path, options)
+                # GPU fonctionnel → période de fonctionnement saine : le
+                # circuit breaker peut revenir à l'état "sain" après N réussites.
+                breaker.record_success()
+                return result
 
             except Exception as e:
                 message = str(e).lower()
@@ -253,6 +274,17 @@ class TranscriptionService:
                             cause=cpu_error,
                         ) from cpu_error
 
+                # GPU dégradé (circuit breaker ouvert) : inutile de boucler
+                # sur un contexte corrompu — on sort de la boucle GPU tout de
+                # suite pour échouer vite (ou basculer sur le fallback CPU).
+                if not breaker.allow_recreation():
+                    print(
+                        "[WARNING] GPU dégradé — circuit breaker ouvert, "
+                        "arrêt des tentatives GPU pour cette requête"
+                    )
+                    last_error = e
+                    break
+
                 # Non-CUDA errors: propagate immediately (no retry loop).
                 if not (is_oom or is_corrupted or "cuda" in message):
                     raise
@@ -266,7 +298,13 @@ class TranscriptionService:
                 # attempt: re-create the model if the context is corrupted.
                 reset_cuda_context()
                 if is_corrupted:
-                    self._recreate_gpu_model()
+                    try:
+                        self._recreate_gpu_model()
+                    except ChunkOOMError as recreate_error:
+                        # Recréation refusée (circuit breaker) ou échec :
+                        # on n'insiste pas, la cascade OOM du chunker prend
+                        # le relais (éviction / fallback CPU).
+                        raise recreate_error
                 elif is_oom:
                     clear_gpu_memory()
 

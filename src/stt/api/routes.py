@@ -348,14 +348,18 @@ def make_evict_callback(model_manager, model_type):
                 pass
 
             free_after, _ = _vram_gb()
-            freed = free_after - free_before
+            # RC4 : une mesure None (indisponible) ne doit pas planter le
+            # callback — on retourne la dernière mesure connue ou 0.0.
+            _fb = free_before if free_before is not None else 0.0
+            _fa = free_after if free_after is not None else 0.0
+            freed = _fa - _fb
             _logger.warning(
                 "[EVICT] Modèle %s déchargé — VRAM libérée: %.2f Go "
                 "(libre avant: %.2f, libre après: %.2f)",
                 other.value,
                 freed,
-                free_before,
-                free_after,
+                _fb,
+                _fa,
             )
             return freed
         except Exception as e:
@@ -448,14 +452,17 @@ def make_evict_both_callback(model_manager):
                 pass
 
             free_after, _ = _vram_gb()
+            # RC4 : tolérer une mesure None (information indisponible).
+            _fb = free_before if free_before is not None else 0.0
+            _fa = free_after if free_after is not None else 0.0
             _logger.warning(
                 "[OOM Cascade] STT déchargé, TTS déchargé — VRAM libre: "
                 "%.2f Go (libre avant: %.2f, libéré: %.2f Go)",
-                free_after,
-                free_before,
-                free_after - free_before,
+                _fa,
+                _fb,
+                _fa - _fb,
             )
-            return free_after
+            return _fa
         except Exception as e:
             _logger.error(
                 "[OOM Cascade] Échec de la décharge des 2 modèles: "
