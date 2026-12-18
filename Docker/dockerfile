@@ -5,21 +5,122 @@ ENV PATH="/app/venv/bin:$PATH"
 
 WORKDIR /app
 
-RUN mkdir -p /rootPath /output
+RUN mkdir -p /rootPath /output /app/speakers /output/TTS_output /app/models/whisper /app/models/tts
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     python3 python3-venv python3-pip python3-dev build-essential \
-    ffmpeg && \
+    ffmpeg libsndfile1 espeak-ng && \
     rm -rf /var/lib/apt/lists/*
+
+# 0) Génération des voix de référence XTTS-v2 (déterministe, 100% locale).
+#    XTTS-v2 exige un speaker_wav pour la synthèse zero-shot. Les clients
+#    OpenAI (ex. Open WebUI via /v1/audio/speech) n'envoient aucun wav de
+#    référence (le champ voice "alloy" n'a pas d'équivalent XTTS), donc on
+#    embarque plusieurs WAV de référence générés à la construction de l'image
+#    avec espeak-ng. Fichiers présents DANS l'image (pas un volume) :
+#    toujours disponibles. Listés par GET /tts/voices.
+#
+#    default_fr.wav : voix par défaut (fallback de src/tts/engine.py,
+#    configurable via TTS_DEFAULT_SPEAKER) — NE PAS MODIFIER (texte, voix
+#    et paramètres figés : c'est la référence du fallback existant).
+#
+#    Voix supplémentaires (voix espeak-ng vérifiées sur Ubuntu 22.04 :
+#    fr, fr-m, fr-f, ... ; -s = débit en mots/minute) :
+#      - fr_homme  : voix masculine (fr-m), débit 150
+#      - fr_femme  : voix féminine (fr-f), débit 150
+#      - fr_rapide : voix fr neutre, débit rapide (200 mots/min)
+#      - fr_lent   : voix fr neutre, débit lent (120 mots/min)
+RUN set -e; \
+    echo "--- espeak-ng $(espeak-ng --version 2>&1) ---"; \
+    espeak-ng --voices=fr; \
+    espeak-ng -v fr -s 150 -w /app/speakers/default_fr.wav \
+        "Bonjour, je suis la voix par défaut de votre service de synthèse vocale." && \
+    echo "[build] default_fr.wav généré" && \
+    espeak-ng -v fr-m -s 150 -w /app/speakers/fr_homme.wav \
+        "Bonjour, je suis une voix masculine du service de synthèse vocale." && \
+    echo "[build] fr_homme.wav généré" && \
+    espeak-ng -v fr-f -s 150 -w /app/speakers/fr_femme.wav \
+        "Bonjour, je suis une voix féminine du service de synthèse vocale." && \
+    echo "[build] fr_femme.wav généré" && \
+    espeak-ng -v fr -s 200 -w /app/speakers/fr_rapide.wav \
+        "Bonjour, je suis une voix au débit rapide du service de synthèse vocale." && \
+    echo "[build] fr_rapide.wav généré" && \
+    espeak-ng -v fr -s 120 -w /app/speakers/fr_lent.wav \
+        "Bonjour, je suis une voix au débit lent du service de synthèse vocale." && \
+    echo "[build] fr_lent.wav généré" && \
+    ls -la /app/speakers/
 
 COPY Docker/requirements.txt .
 
+# 1) Install PyTorch + Torchaudio FIRST, pinned and from the PyTorch CUDA
+#    (cu121) index. Rationale:
+#      - coqui-tts (idiap fork) requires torch>=2.2 and torchaudio>=2.2.0,
+#        declared only as cpu/cuda extras (never as hard deps) — pip would
+#        otherwise not install torchaudio at all (root cause of the prod TTS
+#        failure: "PyTorch and Torchaudio libraries ... not found").
+#      - torch 2.5.1 / torchaudio 2.5.1 wheels +cu121 are CUDA 12.1 builds,
+#        compatible with this image's CUDA 12.3 runtime (minor-version
+#        backward compatibility), and supported on Python 3.10 (Ubuntu 22.04).
+#      - Installing torch before the rest of requirements.txt avoids pip's
+#        resolver pulling a CPU torch from PyPI as a transitive dependency.
+#    See docs/DEPLOYMENT.md for version rationale.
+ENV TORCH_CUDA_INDEX=https://download.pytorch.org/whl/cu121
+
 RUN python3 -m venv /app/venv && \
     pip install --no-cache-dir -U pip setuptools wheel && \
+    pip install --no-cache-dir \
+        torch==2.5.1+cu121 \
+        torchaudio==2.5.1+cu121 \
+        --index-url ${TORCH_CUDA_INDEX} && \
     pip install --no-cache-dir -r requirements.txt
 
+# 2) Fail the build early if torch/torchaudio are not importable together,
+#    and if transformers is compatible with the pinned torch.
+#    A dependency regression breaks the build here instead of surfacing in
+#    production at POST /v1/audio/speech.
+#    - transformers must be <=5.17: from 5.18.0 on,
+#      transformers/utils/import_utils.py::get_device_type() calls
+#      torch.accelerator.current_accelerator() unconditionally, and that API
+#      only exists in torch>=2.6 — incompatible with the pinned torch
+#      2.5.1+cu121. In 5.18+, `import transformers.masking_utils` crashes with
+#      AttributeError: module 'torch' has no attribute 'accelerator' (this
+#      check reproduces that exact import path).
+#    - The check runs in a SUBPROCESS without GPU (cuda False is expected in
+#      build and is only printed, never asserted) and exercises the REAL
+#      XTTS import chain: transformers.masking_utils,
+#      GenerationMixin/GPT2PreTrainedModel, CausalLMOutputWithCrossAttentions
+#      (imports of coqui-tts gpt_inference.py), then the full coqui-tts XTTS
+#      import chain (TTS.api, TTS.tts.models.xtts) to catch any regression
+#      at build time.
+RUN python - <<'EOF'
+import subprocess, sys
+code = (
+    "import torch, torchaudio, transformers\n"
+    "print('torch', torch.__version__, 'torchaudio', torchaudio.__version__, "
+    "'transformers', transformers.__version__, 'cuda', torch.cuda.is_available())\n"
+    "import transformers.masking_utils\n"
+    "from transformers import GenerationMixin, GPT2PreTrainedModel, GenerationConfig, "
+    "LogitsProcessorList, PreTrainedModel, StoppingCriteriaList\n"
+    "from transformers.modeling_outputs import CausalLMOutputWithCrossAttentions\n"
+    "from transformers.generation.utils import GenerateOutput\n"
+    "import TTS.api\n"
+    "import TTS.tts.models.xtts\n"
+    "import TTS.tts.layers.xtts.gpt_inference\n"
+    "print('XTTS import chain OK')\n"
+)
+r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+print(r.stdout, end="")
+if r.returncode != 0:
+    sys.stderr.write(r.stderr)
+    sys.exit(r.returncode)
+EOF
+
 COPY src/ ./src/
+
+# Persist models (Whisper + XTTS-v2) across container restarts.
+# Mount a host directory over /app/models (see compose).
+VOLUME ["/app/models"]
 
 EXPOSE 9200
 

@@ -70,12 +70,13 @@ class TestTranscriptionServiceTranscribeWithRetry:
         assert segments[0] == mock_segment
         assert info == mock_info
 
-        # Vérifier les appels
+        # Vérifier les appels (task="transcribe" est passé explicitement)
         mock_model.transcribe.assert_called_once_with(
             "audio.wav",
             beam_size=5,
             log_progress=True,
             multilingual=True,
+            task="transcribe",
             language=None,
         )
 

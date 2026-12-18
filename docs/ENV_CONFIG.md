@@ -18,6 +18,38 @@
 
 > **Security**: `API_KEY` must be defined only in the `.env` file (loaded via `env_file` in compose). It must never be defined in the `compose.yaml`.
 
+## Model Manager Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DEFAULT_MODEL` | `stt` | Model loaded at startup (`stt` or `tts`). Only one model is loaded at a time due to GPU memory limits (unless `KEEP_BOTH_MODELS=true`). |
+| `SWAP_TIMEOUT_MINUTES` | `30` | Minutes of inactivity before swapping back to the default model. When the non-default model is not used for this duration, it is unloaded and the default model is reloaded. Disabled when `KEEP_BOTH_MODELS=true`. |
+| `KEEP_BOTH_MODELS` | `false` | `true` = charge STT+TTS simultaneously at startup (no swap, no timeout timer — eliminates swap latency); requires ~4.8 GB of free VRAM (Whisper large-v3 ~2.3 GB + XTTS-v2 ~2.5 GB), plus ~1 GB safety margin. If not enough free VRAM is available, the server logs a WARN and automatically falls back to the classic single-model swap mode. `false` = dynamic swap (default, unchanged behavior). |
+| `KEEP_BOTH_VRAM_MARGIN_GB` | `1.0` | **Marge VRAM (Go)** à préserver après le chargement des deux modèles. La formule de vérification est : `requis = estimate_TTS (2.5) + marge`. Avec la valeur par défaut (1.0), il faut ≥ 3.5 Go libres pour activer le mode keep-both. Pour tester avec un GPU partagé (ex. Ollama), vous pouvez réduire cette marge (ex. `0.3` ou `0.1`) — mais **risque d'OOM accru**. Ne descendre sous 0.5 que si vous assumez le risque. Valeurs conseillées : `1.0` (sûr), `0.3` (test), `0.1` (expérimental). Cette marge est aussi utilisée pour décider si le modèle évicté peut être rechargé après un OOM. |
+| `OOM_EVICTION` | `true` (keep-both) / `false` (swap) | **Éviction OOM** : réagir à l'OOM réel au lieu de l'anticiper. Si une requête STT ou TTS provoque un `CUDA out of memory` (même après réduction du batch par le chunking), le `ModelManager` décharge l'**autre** modèle, libère la VRAM (`empty_cache` + `synchronize`) puis **réessaie la requête une seule fois**. Après la requête, le modèle évicté est rechargé si la VRAM libre le permet (`estimate + KEEP_BOTH_VRAM_MARGIN_GB`), sinon il reste déchargé et sera rechargé à la demande. Une seule tentative de retry : un second OOM est propagé en erreur (pas de boucle infinie). N'a **aucun effet en mode swap** (un seul modèle chargé). Désactiver via `OOM_EVICTION=false` pour retrouver le comportement strict « OOM = erreur 500 ». |
+
+## Model Storage Variables
+
+Models are downloaded **once** on first use, then served from this directory. Mount a persistent host directory over `/app/models` (see compose) so they survive container recreation. Requires ~5 GB of host disk space.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `WHISPER_MODEL_DIR` | `/app/models/whisper` | faster-whisper download root (passed as `download_root` to `WhisperModel`). Replaces the old `~/.cache/whisper` / HF hub cache location. |
+| `TTS_MODEL_DIR` | `/app/models/tts` | coqui-tts `TTS_HOME` directory (XTTS-v2 model). Set before the `TTS` package is imported, so models are written here instead of `~/.local/share/tts`. |
+
+## TTS Configuration
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `TTS_MODEL` | `tts_models/multilingual/multi-dataset/xtts_v2` | XTTS-v2 TTS model (Coqui TTS / idiap fork). |
+| `TTS_SPEAKER_DIR` | `/app/speakers` | Directory of reference audio files for voice cloning (passed via `speaker_wav`). Built-in espeak voices are baked into the image at build time. Named voices in the `voice` field of `/v1/audio/speech` are resolved from `TTS_CUSTOM_SPEAKERS_DIR` first, then here. |
+| `TTS_CUSTOM_SPEAKERS_DIR` | `/app/voices_custom` | Directory for custom voices, mounted from the host `./voices/` folder (see `Docker/compose.yaml`). Scanned before `TTS_SPEAKER_DIR`: if the same voice name exists in both, the custom one wins. Drop WAV files into `./voices/` on the host (e.g. `fr_fr_denise.wav` → voice `fr_fr_denise`), no rebuild needed. |
+| `TTS_DEFAULT_SPEAKER` | `/app/speakers/default_fr.wav` | Default reference WAV used when the request provides no usable voice (XTTS-v2 zero-shot requires a reference WAV). Generated during the Docker build with espeak-ng (baked into the image, not a volume). Point it to any existing WAV to change the default voice. If the file is missing, TTS requests fail with a 400 error (actionable message, not a 500). |
+| `TTS_OUTPUT_DIR` | `/output/TTS_output` | Output directory for generated TTS audio files (WAV). |
+| `TTS_DEFAULT_LANGUAGE` | `fr` | Default language for synthesis (ISO 639-1 code). |
+| `TTS_DEFAULT_SPEED` | `1.0` | Default playback speed (between 0.5 and 2.0). |
+| `COQUI_TOS_AGREED` | `1` | Accepts the CPML non-commercial license for XTTS-v2. Required in headless environments to avoid interactive license prompts. Set to `1` by default. |
+
 ## Operational Variables
 
 | Variable | Default | Description |
@@ -35,6 +67,19 @@
 | `BATCH_SIZE` | `None` | Batch size for `BatchedInferencePipeline`. |
 
 ## Recommendations for 8 GB VRAM
+
+### Keep Both Models Loaded (`KEEP_BOTH_MODELS=true`)
+
+To eliminate swap latency between transcription and speech synthesis, both models can stay loaded simultaneously. VRAM budget estimate:
+
+| Component | VRAM (peak) |
+|-----------|-------------|
+| Whisper large-v3 (`int8_float16`) | ~2.3 GB |
+| XTTS-v2 | ~1.8–2.5 GB |
+| **Total (both models)** | **~4.8 GB** |
+| Recommended safety margin (other GPU processes, CUDA overhead) | ~1 GB |
+
+**Requirements**: at least ~5.8 GB of free VRAM at startup. On an 8 GB GPU shared with other processes (e.g. Ollama), this is tight: check free VRAM before enabling (`nvidia-smi`). If insufficient, the server falls back automatically to swap mode (WARN log at startup) — no crash, just the classic behavior.
 
 ### Default Configuration (recommended)
 ```bash
@@ -81,7 +126,7 @@ docker run -d \
   -e FALLBACK_TO_CPU=true \
   -e MAX_RETRIES=3 \
   -v ./output:/output \
-  -v ~/.cache/whisper:/root/.cache/whisper \
+  -v /mnt/Nvme_Apps/Faster_Whisper/Models:/app/models \
   -p 9200:9200 \
   --name stt-container \
   your-stt-image
