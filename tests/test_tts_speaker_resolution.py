@@ -1,10 +1,11 @@
 """Tests de la résolution de voix TTS.
 
 Couvre :
-- resolve_speaker() : voix par défaut, voix nommée, chemin explicite,
-  fallback universel (voix inconnue / voix OpenAI → défaut + WARN) ;
+- resolve_speaker() : voix par défaut (si aucune voix fournie), voix
+  nommée, chemin explicite, erreur explicite pour voix inconnue / voix
+  OpenAI standard non déposées sur disque ;
 - engine.synthesize() : le speaker_wav résolu est bien passé au modèle ;
-- POST /v1/audio/speech : fallback voix par défaut, voix nommée ;
+- POST /v1/audio/speech : voix nommée, erreur 400 pour voix inconnue ;
 - POST /tts/synthesize : clonage vocal inchangé (speaker_wav prioritaire).
 """
 
@@ -115,32 +116,50 @@ class TestResolveSpeaker:
         result = resolve_speaker(str(custom))
         assert result == str(custom)
 
-    def test_unknown_named_voice_falls_back_to_default(self, speakers_dir, caplog):
-        """Un nom inconnu (ex. 'bob') retombe sur la voix par défaut avec un
-        log WARN — plus de SpeakerResolutionError (choix volontairement
-        permissif pour ne pas casser les clients)."""
-        import logging
-        with caplog.at_level(logging.WARNING):
-            result = resolve_speaker("bob")
-        assert result == str(speakers_dir / "default_fr.wav")
-        assert any("bob" in r.getMessage() for r in caplog.records
-                   if r.levelno == logging.WARNING)
+    def test_unknown_named_voice_raises_with_available_list(self, speakers_dir):
+        """Un nom inconnu (ex. 'bob') lève SpeakerResolutionError avec un
+        message listant les voix disponibles (plus de fallback silencieux)."""
+        with pytest.raises(SpeakerResolutionError) as exc_info:
+            resolve_speaker("bob")
+        message = str(exc_info.value)
+        assert "Unknown voice: 'bob'" in message
+        # Les voix disponibles sur disque sont listées dans le message
+        assert "alice" in message
+        assert "default_fr" in message
+        assert "GET /tts/voices" in message
 
-    def test_openai_voices_fall_back_to_default(self, speakers_dir, caplog):
-        """Les voix OpenAI standard (alloy, echo, ...) tombent sur la voix
-        par défaut avec un log INFO dédié (envoi attendu de la part des
-        clients OpenAI — pas un WARN)."""
-        import logging
-        # voice=None → défaut
+    def test_unknown_voice_lists_both_dirs(self, speakers_dir, custom_dir):
+        """Le message d'erreur mentionne les voix des DEUX répertoires
+        (custom + espeak), pour orienter l'utilisateur."""
+        (custom_dir / "zoe.wav").write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+        with pytest.raises(SpeakerResolutionError) as exc_info:
+            resolve_speaker("bob")
+        message = str(exc_info.value)
+        assert "zoe" in message   # voix custom
+        assert "alice" in message  # voix espeak
+
+    def test_empty_voice_falls_back_to_default(self, speakers_dir):
+        """voice=None ou vide → voix par défaut (comportement conservé :
+        l'absence de voix fournie n'est pas une erreur)."""
         assert resolve_speaker(None) == str(speakers_dir / "default_fr.wav")
-        # voice="" → défaut
         assert resolve_speaker("") == str(speakers_dir / "default_fr.wav")
-        # voix OpenAI standard → fallback défaut + log INFO
-        with caplog.at_level(logging.INFO):
-            result = resolve_speaker("alloy")
-        assert result == str(speakers_dir / "default_fr.wav")
-        assert any("Voix OpenAI 'alloy' non native" in r.message
-                   for r in caplog.records if r.levelno == logging.INFO)
+
+    def test_openai_voice_not_on_disk_raises_with_available_list(self, speakers_dir):
+        """Les voix OpenAI standard non déposées sur disque (alloy, echo,
+        ...) lèvent SpeakerResolutionError listant les voix disponibles."""
+        with pytest.raises(SpeakerResolutionError) as exc_info:
+            resolve_speaker("alloy")
+        message = str(exc_info.value)
+        assert "Unknown voice: 'alloy'" in message
+        assert "alice" in message
+        assert "GET /tts/voices" in message
+
+    def test_openai_voice_deposited_on_disk_resolves(self, speakers_dir):
+        """Une voix OpenAI standard réellement déposée sur disque (alloy.wav)
+        est résolue normalement — seule l'absence sur disque provoque l'erreur."""
+        (speakers_dir / "alloy.wav").write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+        result = resolve_speaker("alloy")
+        assert result == str(speakers_dir / "alloy.wav")
 
     def test_missing_default_voice_raises_actionable_error(self, speakers_dir):
         """Voix par défaut absente du disque → erreur 400 actionnable."""
@@ -270,9 +289,9 @@ class TestEngineSpeakerResolution:
         assert kwargs["speaker_wav"] == custom
 
     @pytest.mark.asyncio
-    async def test_synthesize_unknown_voice_falls_back_to_default(self, speakers_dir):
-        """Voix inconnue → fallback voix par défaut (pas d'exception)."""
-        from src.tts.engine import TTSEngine
+    async def test_synthesize_unknown_voice_raises(self, speakers_dir):
+        """Voix inconnue → SpeakerResolutionError (plus de fallback)."""
+        from src.tts.engine import TTSEngine, SpeakerResolutionError
 
         engine = TTSEngine()
         engine._loaded = True
@@ -283,10 +302,10 @@ class TestEngineSpeakerResolution:
         engine._get_audio_duration = MagicMock(return_value=1.0)
         engine._get_gpu_peak_memory = MagicMock(return_value=0.0)
 
-        await engine.synthesize(text="Bonjour", voice="inconnue")
+        with pytest.raises(SpeakerResolutionError):
+            await engine.synthesize(text="Bonjour", voice="inconnue")
 
-        kwargs = engine.model.tts_to_file.call_args.kwargs
-        assert kwargs["speaker_wav"] == str(speakers_dir / "default_fr.wav")
+        engine.model.tts_to_file.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -341,14 +360,9 @@ def stt_config_router():
 
 class TestEndpointSpeakerResolution:
     def test_openai_speech_without_voice_uses_default(self, speakers_dir):
-        """Requête OpenAI sans voice → voix par défaut transmise au moteur.
-
-        Note : le schéma OpenAI a voice='default' par défaut ; on crée donc
-        aussi un fichier default.wav dans le répertoire speakers pour
-        simuler la voix par défaut embarquée sous ce nom, OU on envoie
-        voice='default' attendu : le comportement attendu en prod est que
-        les voix OpenAI inconnues tombent sur la voix par défaut.
-        """
+        """Requête OpenAI sans voice → le schéma fournit voice='default' ;
+        la voix 'default.wav' doit exister sur disque, sinon erreur 400
+        actionnable (plus de fallback silencieux)."""
         captured = {}
         client = _make_client(captured)
         try:
@@ -383,9 +397,9 @@ class TestEndpointSpeakerResolution:
         finally:
             stt_config.api_key = client._original_key
 
-    def test_openai_speech_unknown_voice_falls_back_to_default(self, speakers_dir):
-        """Voix nommée inexistante ('bob') → fallback voix par défaut (plus
-        de 400 — les clients OpenAI standards ne doivent jamais casser)."""
+    def test_openai_speech_unknown_voice_returns_400(self, speakers_dir):
+        """Voix nommée inexistante ('bob') → erreur 400 OpenAI-style
+        listant les voix disponibles (plus de fallback silencieux)."""
         captured = {}
         client = _make_client(captured)
         try:
@@ -395,15 +409,19 @@ class TestEndpointSpeakerResolution:
                 json={"input": "Bonjour", "voice": "bob",
                       "response_format": "wav"},
             )
-            assert response.status_code == 200
-            assert captured["speaker_wav"] == str(
-                speakers_dir / "default_fr.wav"
-            )
+            assert response.status_code == 400
+            body = response.json()
+            message = body["error"]["message"]
+            assert "Unknown voice: 'bob'" in message
+            assert "alice" in message
+            assert "GET /tts/voices" in message
+            assert "speaker_wav" not in captured
         finally:
             stt_config.api_key = client._original_key
 
-    def test_openai_speech_openai_voice_falls_back_to_default(self, speakers_dir):
-        """Voix OpenAI standard ('alloy') → fallback voix par défaut."""
+    def test_openai_speech_openai_voice_returns_400(self, speakers_dir):
+        """Voix OpenAI standard ('alloy') non déposée sur disque → erreur
+        400 OpenAI-style listant les voix disponibles."""
         captured = {}
         client = _make_client(captured)
         try:
@@ -413,10 +431,13 @@ class TestEndpointSpeakerResolution:
                 json={"input": "Bonjour", "voice": "alloy",
                       "response_format": "wav"},
             )
-            assert response.status_code == 200
-            assert captured["speaker_wav"] == str(
-                speakers_dir / "default_fr.wav"
-            )
+            assert response.status_code == 400
+            body = response.json()
+            message = body["error"]["message"]
+            assert "Unknown voice: 'alloy'" in message
+            assert "alice" in message
+            assert "GET /tts/voices" in message
+            assert "speaker_wav" not in captured
         finally:
             stt_config.api_key = client._original_key
 

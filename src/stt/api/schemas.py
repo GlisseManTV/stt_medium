@@ -106,10 +106,11 @@ class OpenAISpeechRequest(BaseModel):
         default="default",
         description=(
             "Nom de voix ou chemin WAV de référence. Un nom 'mon_voice' est "
-            "résolu vers <TTS_SPEAKER_DIR>/mon_voice.wav (voir GET /tts/voices "
-            "pour la liste des voix embarquées). Tout nom inconnu (y compris "
-            "les voix OpenAI standard alloy, echo, ...) retombe sur la voix "
-            "par défaut du container avec un log WARN — jamais d'erreur 400."
+            "résolu vers <TTS_CUSTOM_SPEAKERS_DIR>/mon_voice.wav puis "
+            "<TTS_SPEAKER_DIR>/mon_voice.wav (voir GET /v1/audio/voices "
+            "pour la liste des voix découvertes). Tout nom inconnu (y compris "
+            "les voix OpenAI standard alloy, echo, ... non déposées sur "
+            "disque) renvoie une erreur 400 listant les voix disponibles."
         ),
     )
     response_format: str = Field(default="mp3", description="Format audio: mp3|opus|aac|flac|wav|pcm")

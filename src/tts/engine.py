@@ -23,18 +23,31 @@ class SpeakerResolutionError(Exception):
     """Erreur levée quand la résolution de la voix échoue.
 
     Levée par :func:`resolve_speaker` quand aucun WAV de référence
-    exploitable n'est trouvé (voix nommée inexistante ET voix par défaut
-    absente du disque). Les routes TTS la traduisent en erreur 400
+    exploitable n'est trouvé : voix nommée inexistante (nom absent des
+    deux répertoires, y compris les voix OpenAI standard "alloy",
+    "echo", ... si elles ne sont pas déposées sur disque), voix
+    explicitement absente (None/""), ou voix par défaut elle-même
+    absente du disque. Les routes TTS la traduisent en erreur 400
     actionnable (jamais un 500 nu).
     """
 
 
-# Voix standard de l'API TTS OpenAI — n'ont pas d'équivalent XTTS.
-# Envoyées par défaut par certains clients (libs openai, Open WebUI) :
-# elles retombent sur la voix par défaut du container (log INFO dédié).
-_OPENAI_STANDARD_VOICES = frozenset(
-    {"alloy", "echo", "fable", "onyx", "nova", "shimmer"}
-)
+def _available_voice_names() -> list:
+    """Noms des WAV disponibles (répertoire custom puis speaker_dir, triés).
+
+    Utilisé dans les messages d'erreur de :func:`resolve_speaker` pour
+    lister les voix exploitables (mêmes répertoires que GET /tts/voices).
+    """
+    names: list = []
+    for directory in (config.custom_speaker_dir, config.speaker_dir):
+        try:
+            entries = sorted(os.listdir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.lower().endswith(".wav"):
+                names.append(entry[:-4])
+    return names
 
 
 def resolve_speaker(voice: Optional[str] = None) -> str:
@@ -49,11 +62,13 @@ def resolve_speaker(voice: Optional[str] = None) -> str:
          cf. Docker/dockerfile et GET /tts/voices). Le répertoire custom
          est prioritaire : si les deux contiennent le même nom, la voix
          custom gagne.
-      3. Tout ``voice`` inconnu (nom absent des deux répertoires, voix
-         OpenAI standard comme "alloy", ou aucun voice fourni) → voix par
-         défaut ``config.default_speaker`` avec un log WARN (INFO pour les
-         voix OpenAI standard, envoi attendu de la part des clients OpenAI).
-         Choix volontairement permissif : aucun client ne casse sur un 400.
+      3. ``voice`` absent (None/"") → voix par défaut
+         ``config.default_speaker``.
+      4. Tout autre cas (nom inconnu, y compris les voix OpenAI standard
+         "alloy", "echo", ... non déposées sur disque) →
+         :exc:`SpeakerResolutionError` avec un message listant les voix
+         disponibles. Pas de fallback silencieux : les voix sont
+         découvertes via GET /tts/voices.
 
     Args:
         voice: Nom de voix ou chemin WAV fourni par le client (optionnel).
@@ -62,8 +77,8 @@ def resolve_speaker(voice: Optional[str] = None) -> str:
         Chemin absolu du WAV de référence existant.
 
     Raises:
-        SpeakerResolutionError: voix par défaut absente du disque
-            (seul cas d'échec — le fallback couvre tout le reste).
+        SpeakerResolutionError: voix inconnue, voix None/vide sans voix
+            par défaut exploitable, ou voix par défaut absente du disque.
     """
     speaker_dir = config.speaker_dir
     custom_speaker_dir = config.custom_speaker_dir
@@ -85,47 +100,52 @@ def resolve_speaker(voice: Optional[str] = None) -> str:
             logger.debug("[TTS] Voix résolue depuis le nom '%s': %s", voice, candidate)
             return os.path.abspath(candidate)
 
-        # Cas 3 : voice inconnu → fallback voix par défaut (jamais de 400).
-        # Voix OpenAI standard (alloy, echo, ...) : INFO ; tout autre nom :
-        # WARN (probablement une erreur de configuration côté client).
-        default_speaker = config.default_speaker
-        if voice.lower() in _OPENAI_STANDARD_VOICES:
-            logger.info(
-                "[TTS] Voix OpenAI '%s' non native (pas d'équivalent XTTS), "
-                "utilisation de la voix par défaut: %s",
-                voice,
-                default_speaker,
-            )
-        else:
-            logger.warning(
-                "[TTS] Voix '%s' inconnue (recherché '%s.wav' dans %s puis %s), "
-                "fallback vers la voix par défaut: %s. Consultez GET /tts/voices "
-                "pour la liste des voix disponibles, ou déposez un '%s.wav' "
-                "dans %s (voix custom) ou %s (voix espeak).",
-                voice,
-                voice,
-                custom_speaker_dir,
-                speaker_dir,
-                default_speaker,
-                voice,
-                custom_speaker_dir,
-                speaker_dir,
-            )
+        # Cas 3 : voice inconnu → erreur explicite (pas de fallback).
+        # Y compris les voix OpenAI standard ("alloy", "echo", ...) : si
+        # elles ne correspondent à aucune voix déposée sur disque, elles
+        # produisent la même erreur listant les voix disponibles.
+        available = _available_voice_names()
+        available_str = ", ".join(available) if available else "(aucune)"
+        logger.error(
+            "[TTS] Voix '%s' inconnue (recherché '%s.wav' dans %s puis %s). "
+            "Voix disponibles: %s. Consultez GET /tts/voices pour la liste "
+            "des voix découvertes, ou déposez un '%s.wav' dans %s "
+            "(voix custom) ou %s (voix espeak).",
+            voice,
+            voice,
+            custom_speaker_dir,
+            speaker_dir,
+            available_str,
+            voice,
+            custom_speaker_dir,
+            speaker_dir,
+        )
+        raise SpeakerResolutionError(
+            f"Unknown voice: '{voice}'. No WAV found in '{custom_speaker_dir}' "
+            f"or '{speaker_dir}' for this voice name. Available voices: "
+            f"{available_str}. See GET /tts/voices for the list of discovered "
+            f"voices, or drop a '{voice}.wav' file into "
+            f"'{custom_speaker_dir}' (custom voices) or '{speaker_dir}'."
+        )
 
-    # Voix par défaut (baked into the image at build time)
+    # Cas 4 : aucune voix fournie → voix par défaut (baked into the image).
     default_speaker = config.default_speaker
     if not os.path.isfile(default_speaker):
+        available = _available_voice_names()
+        available_str = ", ".join(available) if available else "(aucune)"
         raise SpeakerResolutionError(
             f"Default voice not found at '{default_speaker}'. "
             f"The reference WAV is generated during the Docker build "
             f"(espeak-ng, cf. Docker/dockerfile). Rebuild the image or set "
-            f"TTS_DEFAULT_SPEAKER to an existing WAV file."
+            f"TTS_DEFAULT_SPEAKER to an existing WAV file. "
+            f"Available voices on disk: {available_str} "
+            f"(see GET /tts/voices); you can also pass an explicit "
+            f"speaker_wav path or a discovered voice name."
         )
-    if not voice:
-        logger.info(
-            "[TTS] Voix par défaut utilisée (aucun speaker fourni dans la requête): %s",
-            default_speaker,
-        )
+    logger.info(
+        "[TTS] Voix par défaut utilisée (aucun speaker fourni dans la requête): %s",
+        default_speaker,
+    )
     return os.path.abspath(default_speaker)
 
 
@@ -316,9 +336,9 @@ class TTSEngine:
             dict with: audio_path, duration, processing_time, gpu_peak_memory_mb
 
         Raises:
-            SpeakerResolutionError: only when the default voice itself is
-                missing from disk (unknown voice names fall back to the
-                default voice with a WARN log — see resolve_speaker).
+            SpeakerResolutionError: voice name unknown on disk (including
+                OpenAI standard voices not deposited as WAV) or default
+                voice itself missing — see resolve_speaker.
         """
         if not self._loaded:
             raise RuntimeError("TTS model not loaded. Call load() first.")

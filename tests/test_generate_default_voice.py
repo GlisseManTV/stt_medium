@@ -3,7 +3,8 @@
 Couvre :
 - Le script produit un WAV valide quand XTTS est mocké.
 - resolve_speaker() utilise toujours TTS_DEFAULT_SPEAKER après remplacement
-  du fichier par le script (le fallback ne casse pas).
+  du fichier par le script ; une voix inconnue lève désormais une erreur
+  explicite (plus de fallback silencieux).
 """
 
 import sys
@@ -203,6 +204,8 @@ class TestResolveSpeakerAfterReplacement:
         result = resolve_speaker("alice")
         assert result == str(named_wav)
 
-        # Le fallback vers le défaut doit aussi fonctionner
-        result = resolve_speaker("voix_inconnue")
-        assert result == str(default_wav)
+        # Une voix inconnue lève désormais une erreur explicite (plus de
+        # fallback silencieux vers le défaut — cf. resolve_speaker).
+        from src.tts.engine import SpeakerResolutionError
+        with pytest.raises(SpeakerResolutionError):
+            resolve_speaker("voix_inconnue")

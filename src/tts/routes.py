@@ -112,9 +112,10 @@ async def synthesize(
         )
 
     # Résolution de la voix : speaker_wav explicite prioritaire (clonage
-    # vocal inchangé), sinon nom de voix ou fallback sur la voix par défaut
-    # (baked into the image). Tout nom inconnu retombe sur la voix par défaut
-    # (log WARN) — seul un défaut absent du disque renvoie une erreur 400.
+    # vocal inchangé), sinon nom de voix (custom puis espeak) ou voix par
+    # défaut si aucune voix n'est fournie. Tout nom inconnu (y compris les
+    # voix OpenAI standard non déposées sur disque) renvoie une erreur 400
+    # actionnable listant les voix disponibles.
     try:
         resolved_speaker = resolve_speaker(speaker_wav)
     except SpeakerResolutionError as e:

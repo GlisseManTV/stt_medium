@@ -235,7 +235,7 @@ The request body is JSON.
 |-----------|------|----------|-------------|
 | `model` | `string` | ❌ | Model name (default: `tts-1`). Ignored — the actual model used is XTTS-v2. |
 | `input` | `string` | ✅ | Text to synthesize (1 to 4096 characters) |
-| `voice` | `string` | ❌ | Voice name or WAV path. A name like `mon_voice` is resolved to `<TTS_SPEAKER_DIR>/mon_voice.wav` (see `GET /tts/voices` for the list of built-in voices). Any unknown voice — including the standard OpenAI voices (`alloy`, `echo`, ...) — falls back to the container's default voice with a `WARN` log (see below); this endpoint never returns a `400` for an unknown voice. |
+| `voice` | `string` | ❌ | Voice name or WAV path. A name like `mon_voice` is resolved to `<TTS_CUSTOM_SPEAKERS_DIR>/mon_voice.wav` then `<TTS_SPEAKER_DIR>/mon_voice.wav` (see `GET /tts/voices` for the list of available voices). Any unknown voice — including the standard OpenAI voices (`alloy`, `echo`, ...) unless a matching WAV was deposited on disk — returns a `400` error listing the available voices (see below). |
 | `response_format` | `string` | ❌ | Audio format: `mp3` (default), `opus`, `aac`, `flac`, `wav`, or `pcm` |
 | `speed` | `float` | ❌ | Playback speed between `0.25` and `4.0`, default `1.0` (clamped to XTTS range `0.5`-`2.0`) |
 
@@ -245,7 +245,7 @@ The image ships with several reference voices generated at build time with espea
 
 | Voice ID | Description |
 |----------|-------------|
-| `default_fr` | Default French voice (fallback reference — do not rename) |
+| `default_fr` | Default French voice (reference for zero-shot synthesis — do not rename) |
 | `fr_homme` | Male French voice (`fr-m`, 150 wpm) |
 | `fr_femme` | Female French voice (`fr-f`, 150 wpm) |
 | `fr_rapide` | French voice, fast speed (200 wpm) |
@@ -280,15 +280,14 @@ Alias of `GET /tts/voices` in the OpenAI audio-compatible route namespace. Retur
 curl http://192.168.0.100:9200/v1/audio/voices -H "X-API-Key: your-api-key"
 ```
 
-### Voice resolution & default voice
+### Voice resolution & unknown voices
 
 XTTS-v2 performs **zero-shot voice cloning**: every synthesis needs a reference WAV describing the target voice. This endpoint resolves the voice in the following order (also applies to `POST /tts/synthesize`):
 
 1. **Explicit reference WAV** — a `speaker_wav` path (via `/tts/synthesize`) is used as-is, unchanged (voice cloning).
 2. **Named voice** — `voice: "fr_homme"` is resolved to `<TTS_CUSTOM_SPEAKERS_DIR>/fr_homme.wav` first (custom voices, from the host `./voices/` folder), then `<TTS_SPEAKER_DIR>/fr_homme.wav` (built-in espeak voices) if that file exists. When both directories contain the same name, the custom voice wins.
-3. **Default voice (universal fallback)** — any unknown voice name — including the standard OpenAI voices (`alloy`, `echo`, `fable`, `onyx`, `nova`, `shimmer`) and arbitrary names like `"bob"` — falls back to the container's default voice `TTS_DEFAULT_SPEAKER` (default `/app/speakers/default_fr.wav`) with a `WARN` log (`INFO` for the known OpenAI names). This deliberate permissiveness guarantees that OpenAI-standard clients (openai libs, Open WebUI) never break on a `400`. A log line `[TTS] Voix par défaut utilisée` is emitted at INFO level when no voice is provided at all.
-
-If the default voice file is missing (e.g. custom image built without the espeak-ng step), TTS requests fail with a `400` error explaining how to fix it — never a bare `500`.
+3. **Unknown voice → `400` error** — any voice name that does not match a WAV file on disk — including the standard OpenAI voices (`alloy`, `echo`, `fable`, `onyx`, `nova`, `shimmer`) and arbitrary names like `"bob"` — returns a `400` error (OpenAI error format for `/v1/audio/speech`) listing the available voices and pointing to `GET /tts/voices`. There is no silent fallback to the default voice: voices are discoverable via `GET /tts/voices` / `GET /v1/audio/voices`, and a voice like `alloy` works only if a matching `alloy.wav` was deposited on disk.
+4. **Default voice** — when no voice is provided at all (empty/None `voice`), the container's default voice `TTS_DEFAULT_SPEAKER` (default `/app/speakers/default_fr.wav`) is used. If that file is missing (e.g. custom image built without the espeak-ng step), TTS requests fail with a `400` error explaining how to fix it — never a bare `500`.
 
 **Adding your own voices**: drop one or more WAV files (mono, 16-24 kHz, 6-10 s of clean speech works best) into the `./voices/` folder on the host — it is mounted to `/app/voices_custom` (`TTS_CUSTOM_SPEAKERS_DIR`) — or, alternatively, copy them into the container's speakers directory (`docker cp alice.wav stt-container:/app/speakers/`). The voice is immediately listed by `GET /tts/voices` and usable by name:
 
@@ -344,7 +343,7 @@ Returns binary audio data with the appropriate `Content-Type` header:
 curl http://192.168.0.100:9200/v1/audio/speech \
   -H "X-API-Key: your-api-key" \
   -H "Content-Type: application/json" \
-  -d '{"model":"tts-1","input":"Bonjour le monde","voice":"alloy","response_format":"mp3"}' \
+  -d '{"model":"tts-1","input":"Bonjour le monde","voice":"default_fr","response_format":"mp3"}' \
   --output speech.mp3
 ```
 
@@ -361,7 +360,7 @@ client = OpenAI(
 response = client.audio.speech.create(
     model="tts-1",
     input="Bonjour le monde",
-    voice="alloy",
+    voice="default_fr",
     response_format="mp3"
 )
 
@@ -383,7 +382,7 @@ In Open WebUI, configure the TTS engine:
 | Code | Description |
 |------|-------------|
 | `200` | Successful synthesis, returns audio binary |
-| `400` | Unsupported `response_format` (OpenAI error format) |
+| `400` | Unsupported `response_format` or unknown voice (OpenAI error format; the unknown-voice message lists the available voices) |
 | `401` | Missing or invalid API key |
 | `422` | Validation error (missing `input`, `speed` out of range) |
 | `500` | Internal error (synthesis failure) |
@@ -496,7 +495,7 @@ curl -X POST http://localhost:9200/tts/synthesize \
 | Code | Description |
 |------|-------------|
 | `200` | Successful synthesis |
-| `400` | Validation error (empty text, text > 5000 chars, unsupported language, speed out of range) |
+| `400` | Validation error (empty text, text > 5000 chars, unsupported language, speed out of range, unknown voice — the error message lists the available voices) |
 | `401` | Missing or invalid API key |
 | `422` | Validation error (missing field, invalid body) |
 | `500` | Internal error (synthesis failure, model not loaded) |

@@ -9,7 +9,7 @@ FastAPI audio transcription (STT) and text-to-speech (TTS) service based on [fas
 
 - Real-time audio transcription (WAV)
 - Text-to-speech synthesis with XTTS-v2 (17 languages, voice cloning)
-- Built-in sample voices (generated at image build with espeak-ng): `default_fr`, `fr_homme`, `fr_femme`, `fr_rapide`, `fr_lent` — listed by `GET /tts/voices`, any unknown voice name falls back to the default voice
+- Built-in sample voices (generated at image build with espeak-ng): `default_fr`, `fr_homme`, `fr_femme`, `fr_rapide`, `fr_lent` — listed by `GET /tts/voices`; an unknown voice name returns a `400` error listing the available voices
 - Dynamic model swap: only one model (STT or TTS) loaded at a time to fit in VRAM
 - Keep-Both Mode: load STT and TTS simultaneously when ~5 GB VRAM is free (`KEEP_BOTH_MODELS=true`)
 - OOM eviction: in keep-both mode, if a request fails with OOM, the other model is automatically unloaded to free VRAM, then the request is retried once (`OOM_EVICTION=true`)
@@ -161,7 +161,7 @@ Five reference voices are baked into the image at build time (espeak-ng, determi
 
 | Voice ID | Description |
 |----------|-------------|
-| `default_fr` | Default French voice (fallback) |
+| `default_fr` | Default French voice (reference for zero-shot synthesis) |
 | `fr_homme` | Male French voice |
 | `fr_femme` | Female French voice |
 | `fr_rapide` | French voice, fast speed |
@@ -177,7 +177,7 @@ curl http://localhost:9200/tts/voices
 
 **Adding your own voices**: drop WAV files (mono, 16-24 kHz, 6-10 s of clean speech works best) into the `./voices/` folder at the root of the project — it is mounted to `/app/voices_custom` in the container (`TTS_CUSTOM_SPEAKERS_DIR`). The file name becomes the voice ID (e.g. `fr_fr_denise.wav` → voice `fr_fr_denise`), no rebuild needed. Custom voices take priority over the built-in espeak voices when names collide. Alternatively, without the mount: `docker cp mon_voice.wav stt-container:/app/speakers/`.
 
-Any unknown voice name (including the OpenAI voices `alloy`, `echo`, ...) falls back to the default voice with a `WARN` log — clients never break on a `400`. See [docs/API.md](docs/API.md) for details.
+Any unknown voice name (including the OpenAI voices `alloy`, `echo`, ... unless a matching WAV was deposited on disk) returns a `400` error listing the available voices — there is no silent fallback to the default voice. See [docs/API.md](docs/API.md) for details.
 
 ### Example with Python (requests)
 

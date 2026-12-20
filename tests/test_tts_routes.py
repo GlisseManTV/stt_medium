@@ -465,23 +465,29 @@ class TestOpenAIAudioSpeechEndpoint:
 
         assert response.status_code == 401
 
-    def test_speech_unknown_voice_falls_back_to_default(self, client, auth_headers):
-        """Une voix nommée inexistante (ex. 'alloy' ou 'bob') retombe sur la
-        voix par défaut — plus de 400 (cf. resolve_speaker, fallback universel)."""
+    def test_speech_unknown_voice_returns_400(self, client, auth_headers):
+        """Une voix nommée inexistante (ex. 'alloy' ou 'bob') renvoie une
+        erreur 400 OpenAI-style listant les voix disponibles (plus de
+        fallback silencieux — cf. resolve_speaker)."""
         response = client.post(
             "/v1/audio/speech",
             headers=auth_headers,
             json={"input": "Bonjour", "voice": "alloy", "response_format": "wav"},
         )
 
-        assert response.status_code == 200
+        assert response.status_code == 400
+        message = response.json()["error"]["message"]
+        assert "Unknown voice: 'alloy'" in message
+        assert "GET /tts/voices" in message
+
         response = client.post(
             "/v1/audio/speech",
             headers=auth_headers,
             json={"input": "Bonjour", "voice": "bob", "response_format": "wav"},
         )
 
-        assert response.status_code == 200
+        assert response.status_code == 400
+        assert "Unknown voice: 'bob'" in response.json()["error"]["message"]
 
     def test_speech_speed_clamped(self, client, auth_headers):
         """Test que la vitesse est clampée aux bornes XTTS [0.5, 2.0]."""
@@ -516,9 +522,44 @@ class TestTtsVoicesEndpoint:
         assert default_voice["default"] is True
         other = next(v for v in body["voices"] if v["id"] == "default")
         assert other["default"] is False
-        # Chaque entrée expose id + file
+        # Chaque entrée expose name + id + file (la clé 'name' est requise
+        # par Open WebUI — routers.audio:get_available_voices, sinon KeyError)
         for v in body["voices"]:
+            assert v["name"] == v["id"]
+            assert not v["name"].endswith(".wav")
             assert v["file"].endswith(f"{v['id']}.wav")
+
+    def test_voices_entries_contain_name_key(self, client, auth_headers):
+        """Rétro-compatibilité Open WebUI : chaque voix contient la clé 'name'
+        (nom sans extension .wav) en plus des champs existants id/file/default.
+        """
+        response = client.get("/tts/voices", headers=auth_headers)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["count"] > 0
+        for v in body["voices"]:
+            assert "name" in v
+            assert isinstance(v["name"], str)
+            assert v["name"] == v["id"]
+            assert not v["name"].endswith(".wav")
+            # Champs existants conservés (rétrocompatibilité)
+            assert "id" in v
+            assert "file" in v
+            assert "default" in v
+            assert isinstance(v["default"], bool)
+
+    def test_voices_openai_alias_contains_name_key(self, client, auth_headers):
+        """L'alias OpenAI-compatible GET /v1/audio/voices retourne la même
+        liste avec la clé 'name' sur chaque voix."""
+        response = client.get("/v1/audio/voices", headers=auth_headers)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["count"] == 2
+        for v in body["voices"]:
+            assert "name" in v
+            assert v["name"] == v["id"]
 
     def test_voices_empty_directory(self, client, auth_headers, tmp_path, monkeypatch):
         """Répertoire speakers vide → liste vide, pas de crash."""

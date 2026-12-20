@@ -1118,9 +1118,10 @@ async def tts_synthesize(request: Request, tts_request: TTSSynthesizeRequest):
 
     # Résolution de la voix : même logique que /v1/audio/speech —
     # speaker_wav explicite prioritaire (clonage vocal inchangé), sinon nom
-    # de voix ou fallback sur la voix par défaut (baked into the image).
-    # Tout nom inconnu retombe sur la voix par défaut (log WARN), jamais un
-    # 500 nu ; seul un défaut absent du disque renvoie une erreur 400.
+    # de voix (custom puis espeak) ou voix par défaut si aucune voix n'est
+    # fournie. Tout nom inconnu (y compris les voix OpenAI standard non
+    # déposées sur disque) renvoie une erreur 400 actionnable listant les
+    # voix disponibles — jamais un 500 nu.
     from src.tts.engine import SpeakerResolutionError, resolve_speaker
 
     try:
@@ -1261,12 +1262,13 @@ async def openai_audio_speech(request: Request, speech_request: OpenAISpeechRequ
 
     # Résolution de la voix (avant le swap GPU pour échouer vite) :
     #   1. voice = chemin WAV existant (clonage vocal) ;
-    #   2. voice = nom de voix existant → <TTS_SPEAKER_DIR>/<voice>.wav ;
-    #   3. tout voice inconnu (voix OpenAI standard "alloy", "echo", ... ou
-    #      nom arbitraire) → fallback voix par défaut (baked into the image,
-    #      espeak-ng) avec log WARN — aucun 400, les clients OpenAI standards
-    #      ne cassent jamais. Seul cas d'erreur : voix par défaut absente du
-    #      disque (400 OpenAI-style, jamais un 500 nu).
+    #   2. voice = nom de voix existant → <TTS_CUSTOM_SPEAKERS_DIR>/ puis
+    #      <TTS_SPEAKER_DIR>/<voice>.wav ;
+    #   3. voice inconnu (y compris voix OpenAI standard "alloy", "echo",
+    #      ... non déposées sur disque) ou nom arbitraire → erreur 400
+    #      OpenAI-style actionnable listant les voix disponibles (GET
+    #      /tts/voices). Pas de fallback silencieux : les voix sont
+    #      découvertes via GET /v1/audio/voices.
     from src.tts.engine import SpeakerResolutionError, resolve_speaker
 
     try:
@@ -1369,7 +1371,11 @@ def _get_tts_voices() -> dict:
     directory simply contributes no voices (no crash).
 
     Returns:
-        {"voices": [{"id": ..., "file": ..., "default": bool}], "count": int}
+        {"voices": [{"name": ..., "id": ..., "file": ..., "default": bool}], "count": int}
+
+    NB : la clé ``name`` (nom de la voix sans extension .wav) est requise par
+    Open WebUI (routers.audio:get_available_voices) — son absence provoque
+    une KeyError 'name' côté client.
     """
     # NB : config importé via src.tts.engine (objet patché dans les tests)
     from src.tts.engine import config as tts_engine_config
@@ -1405,6 +1411,7 @@ def _get_tts_voices() -> dict:
                 continue
             seen_ids.add(voice_id)
             voices.append({
+                "name": voice_id,
                 "id": voice_id,
                 "file": os.path.abspath(path),
                 "default": os.path.abspath(path) == default_speaker,
