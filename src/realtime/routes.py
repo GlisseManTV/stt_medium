@@ -14,6 +14,7 @@ PCM 24 kHz mono base64. Les modèles sont TOUJOURS partagés via le
 ``ModelManager`` (``app.state.model_manager``).
 """
 
+import base64
 import hmac
 import json
 import logging
@@ -22,8 +23,9 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from src.stt.config import config as stt_config
 
-from .config import realtime_config
 from . import protocol
+from .config import realtime_config
+from .vad import SileroRealtimeVAD, VAD_SPEECH_STARTED, VAD_SPEECH_STOPPED
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +127,11 @@ async def realtime_endpoint(websocket: WebSocket, model: str = None):
         "model": model_id,
         "config": {},          # fusion des session.update reçus
         "turn_count": 0,
+        # VAD serveur (turn_detection) — initialisé à la demande (lazy) car le
+        # chargement Silero peut échouer (paquet absent) sans casser le WS.
+        "vad": None,
+        "current_item_id": None,
+        "pending_audio": b"",  # utérance en attente de transcription (étape 4)
     }
     websocket.state.realtime = session_state
 
@@ -179,17 +186,118 @@ async def _handle_client_event(websocket: WebSocket, session_state: dict,
         )
         await _send_event(websocket, protocol.session_updated_event(dict(session_state["config"])))
 
+    elif event_type == protocol.EV_INPUT_AUDIO_APPEND:
+        await _handle_audio_append(websocket, session_state, event)
+
+    elif event_type == protocol.EV_INPUT_AUDIO_COMMIT:
+        await _handle_audio_commit(websocket, session_state)
+
+    elif event_type == protocol.EV_INPUT_AUDIO_CLEAR:
+        await _handle_audio_clear(websocket, session_state)
+
     elif event_type in (
-        protocol.EV_INPUT_AUDIO_APPEND,
-        protocol.EV_INPUT_AUDIO_COMMIT,
-        protocol.EV_INPUT_AUDIO_CLEAR,
         protocol.EV_CONVERSATION_ITEM_CREATE,
         protocol.EV_RESPONSE_CREATE,
         protocol.EV_RESPONSE_CANCEL,
     ):
-        # Handlers branchés aux étapes 3 à 7 (VAD, transcription, tool relay,
+        # Handlers branchés aux étapes 4 à 7 (transcription, tool relay,
         # synthèse). Journalisés au niveau debug pour ne pas noyer les logs.
         logger.debug("[REALTIME] Événement en attente de handler: %s", event_type)
 
     else:
         logger.debug("[REALTIME] Événement inconnu ignoré: %s", event_type)
+
+
+def _get_vad(session_state: dict):
+    """Retourne (ou crée) le VAD Silero de la session — chargement paresseux.
+
+    Le paquet ``silero-vad`` peut être absent : l'erreur est propagée à
+    l'appelant qui la remonte au client via un événement ``error``.
+    """
+    if session_state.get("vad") is None:
+        session_state["vad"] = SileroRealtimeVAD(
+            sample_rate=realtime_config.sample_rate,
+            threshold=realtime_config.vad_threshold,
+            silence_ms=realtime_config.vad_silence_ms,
+        )
+    return session_state["vad"]
+
+
+async def _handle_audio_append(websocket: WebSocket, session_state: dict,
+                               event: protocol.RealtimeEvent) -> None:
+    """``input_audio_buffer.append`` — trame PCM 24 kHz → VAD Silero.
+
+    Émet ``input_audio_buffer.speech_started`` / ``speech_stopped`` selon la
+    machine à états VAD. L'utérance clôturée est stockée pour la transcription
+    (étape 4).
+    """
+    audio_b64 = event.payload.get("audio", "")
+    if not audio_b64:
+        return
+    try:
+        pcm24 = base64.b64decode(audio_b64)
+    except Exception:
+        logger.warning("[REALTIME] append : base64 invalide ignoré")
+        return
+
+    vad = _get_vad(session_state)
+    vad.push(pcm24)
+
+    try:
+        vad_events = vad.process()
+    except Exception as e:
+        logger.error("[REALTIME] VAD indisponible: %s", e)
+        await _send_event(
+            websocket,
+            protocol.error_event(f"VAD unavailable: {e}", error_type="server_error"),
+        )
+        return
+
+    for vad_event in vad_events:
+        if vad_event.kind == VAD_SPEECH_STARTED:
+            session_state["current_item_id"] = protocol.new_id("item")
+            logger.info("[REALTIME] speech_started (item=%s)", session_state["current_item_id"])
+            await _send_event(
+                websocket,
+                protocol.speech_started_event(session_state["current_item_id"]),
+            )
+        elif vad_event.kind == VAD_SPEECH_STOPPED:
+            item_id = session_state["current_item_id"] or protocol.new_id("item")
+            session_state["current_item_id"] = item_id
+            session_state["pending_audio"] = vad_event.audio_pcm24
+            logger.info(
+                "[REALTIME] speech_stopped — utérance de %d octets PCM 24k "
+                "(transcription à l'étape 4)",
+                len(vad_event.audio_pcm24),
+            )
+            await _send_event(websocket, protocol.speech_stopped_event(item_id))
+
+
+async def _handle_audio_commit(websocket: WebSocket, session_state: dict) -> None:
+    """``input_audio_buffer.commit`` — fin de tour forcée par le client.
+
+    Si une parole est en cours, elle est clôturée immédiatement (équivalent
+    d'un silence VAD) puis le buffer est accusé réception.
+    """
+    vad = _get_vad(session_state)
+    if vad is not None:
+        forced = vad.force_stop()
+        if forced is not None:
+            item_id = session_state["current_item_id"] or protocol.new_id("item")
+            session_state["current_item_id"] = item_id
+            session_state["pending_audio"] = forced.audio_pcm24
+            await _send_event(websocket, protocol.speech_stopped_event(item_id))
+    await _send_event(websocket, protocol.input_audio_committed_event(
+        session_state.get("current_item_id") or "unknown"
+    ))
+
+
+async def _handle_audio_clear(websocket: WebSocket, session_state: dict) -> None:
+    """``input_audio_buffer.clear`` — annulation : on vide buffers et VAD."""
+    vad = _get_vad(session_state)
+    if vad is not None:
+        vad.reset()
+    session_state["pending_audio"] = b""
+    session_state["current_item_id"] = None
+    logger.info("[REALTIME] Buffer audio annulé par le client")
+    await _send_event(websocket, protocol.input_audio_cleared_event())
