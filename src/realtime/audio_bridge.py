@@ -4,13 +4,21 @@ Fonctions de resample PCM 16 bits mono :
 - ``resample_pcm16`` : 24 kHz ↔ 16 kHz via ``soxr`` si disponible, sinon
   interpolation linéaire numpy (fallback sans dépendance).
 
-La transcription Whisper et la file TTS XTTS sont branchées dans les étapes
-suivantes (models partagés via le ``ModelManager`` — jamais d'instanciation
-locale).
+Transcription :
+- ``transcribe_pcm16_24k`` : resample 24k→16k puis transcription via le
+  modèle Whisper PARTAGÉ (``ModelManager.process_request(ModelType.STT, ...)``
+  — jamais d'instanciation locale ; le singleton ``get_model()`` est derrière
+  le wrapper STT enregistré dans le manager).
+
+La file TTS XTTS est branchée à l'étape suivante (mêmes principes de partage).
 """
 
+import asyncio
 import logging
-from typing import Optional
+import os
+import tempfile
+import wave
+from typing import Any, Optional
 
 import numpy as np
 
@@ -88,3 +96,94 @@ def resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
 def resample_24k_to_16k(pcm: bytes) -> bytes:
     """Raccourci 24 kHz → 16 kHz (besoin Whisper et Silero)."""
     return resample_pcm16(pcm, 24000, 16000)
+
+
+# ---------------------------------------------------------------------------
+# Transcription Whisper (modèle partagé via le ModelManager)
+# ---------------------------------------------------------------------------
+
+def _resolve_whisper(engine: Any):
+    """Extrait le ``WhisperModel`` d'un engine du ModelManager.
+
+    Le manager enregistre un ``STTEngineWrapper`` (attribut ``.model`` pointant
+    vers le singleton ``get_model()`` de ``src.stt.api.routes``). Si l'engine
+    EST déjà un modèle Whisper (cas des tests / usages directs), il est retourné
+    tel quel.
+    """
+    model = getattr(engine, "model", None)
+    return model if model is not None else engine
+
+
+def _write_wav16k(pcm16: bytes, path: str) -> None:
+    """Écrit du PCM 16 bits mono 16 kHz dans un fichier WAV (format Whisper)."""
+    with wave.open(path, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)  # PCM 16 bits
+        wav_file.setframerate(16000)
+        wav_file.writeframes(pcm16)
+
+
+def _transcribe_sync(whisper: Any, wav_path: str, language: Optional[str]) -> str:
+    """Appel bloquant de ``whisper.transcribe`` (exécuté hors event loop)."""
+    segments, _info = whisper.transcribe(wav_path, language=language)
+    return " ".join(segment.text for segment in segments).strip()
+
+
+async def transcribe_pcm16_24k(
+    pcm24: bytes,
+    model_manager: Any,
+    language: Optional[str] = None,
+) -> str:
+    """Transcrit une utérance PCM 24 kHz via le Whisper PARTAGÉ.
+
+    Pipeline : resample 24k→16k (soxr ou fallback numpy) → WAV temp →
+    ``model_manager.process_request(ModelType.STT, ...)`` → texte.
+
+    Args:
+        pcm24: utérance PCM 16 bits / 24 kHz / mono (format OWUI).
+        model_manager: instance de ``ModelManager`` (app.state.model_manager).
+        language: code langue ISO pour Whisper ; ``None`` = détection auto.
+
+    Returns:
+        Le transcript (chaîne, possiblement vide si audio silencieux).
+
+    Raises:
+        RuntimeError: si aucun ModelManager n'est fourni.
+        Exception: propagée de la transcription (gérée par l'appelant).
+    """
+    if model_manager is None:
+        raise RuntimeError("ModelManager indisponible pour la transcription")
+    if not pcm24:
+        return ""
+
+    from src.core.model_manager import ModelType
+
+    # 1) Resample 24 kHz → 16 kHz (fréquence native de Whisper).
+    pcm16 = resample_24k_to_16k(pcm24)
+
+    # 2) WAV temporaire (faster-whisper attend un chemin fichier).
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = tmp.name
+        _write_wav16k(pcm16, tmp_path)
+
+        # 3) Transcription via le modèle partagé (swap/gestion de file délégués
+        #    au ModelManager — le Whisper du singleton get_model() est utilisé).
+        async def _request(engine: Any) -> str:
+            whisper = _resolve_whisper(engine)
+            loop = asyncio.get_event_loop()
+            return await loop.run_in_executor(None, _transcribe_sync, whisper, tmp_path, language)
+
+        transcript = await model_manager.process_request(ModelType.STT, _request)
+        logger.info(
+            "[REALTIME] Transcription: %d octets PCM 24k → %.0f caractères",
+            len(pcm24), len(transcript or ""),
+        )
+        return transcript or ""
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass

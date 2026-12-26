@@ -24,6 +24,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from src.stt.config import config as stt_config
 
 from . import protocol
+from .audio_bridge import transcribe_pcm16_24k
 from .config import realtime_config
 from .vad import SileroRealtimeVAD, VAD_SPEECH_STARTED, VAD_SPEECH_STOPPED
 
@@ -266,11 +267,13 @@ async def _handle_audio_append(websocket: WebSocket, session_state: dict,
             session_state["current_item_id"] = item_id
             session_state["pending_audio"] = vad_event.audio_pcm24
             logger.info(
-                "[REALTIME] speech_stopped — utérance de %d octets PCM 24k "
-                "(transcription à l'étape 4)",
+                "[REALTIME] speech_stopped — utérance de %d octets PCM 24k",
                 len(vad_event.audio_pcm24),
             )
             await _send_event(websocket, protocol.speech_stopped_event(item_id))
+            # Fin de tour : transcription Whisper (modèle partagé), puis
+            # relais tool call vers OWUI (étape 5).
+            await _transcribe_pending_audio(websocket, session_state)
 
 
 async def _handle_audio_commit(websocket: WebSocket, session_state: dict) -> None:
@@ -290,6 +293,8 @@ async def _handle_audio_commit(websocket: WebSocket, session_state: dict) -> Non
     await _send_event(websocket, protocol.input_audio_committed_event(
         session_state.get("current_item_id") or "unknown"
     ))
+    # Commit forcé = fin de tour : transcrire l'utérance en attente.
+    await _transcribe_pending_audio(websocket, session_state)
 
 
 async def _handle_audio_clear(websocket: WebSocket, session_state: dict) -> None:
@@ -301,3 +306,52 @@ async def _handle_audio_clear(websocket: WebSocket, session_state: dict) -> None
     session_state["current_item_id"] = None
     logger.info("[REALTIME] Buffer audio annulé par le client")
     await _send_event(websocket, protocol.input_audio_cleared_event())
+
+
+async def _transcribe_pending_audio(websocket: WebSocket, session_state: dict) -> None:
+    """Transcrit l'utérance en attente via le Whisper PARTAGÉ (ModelManager).
+
+    Émet ``conversation.item.input_audio_transcription.completed`` (OWUI ajoute
+    le message au chat) puis stocke le transcript pour le relais tool call
+    ``generate_chat_completion`` (étape 5).
+    """
+    pcm24 = session_state.get("pending_audio")
+    if not pcm24:
+        return
+    session_state["pending_audio"] = b""
+
+    item_id = session_state.get("current_item_id") or protocol.new_id("item")
+    session_state["current_item_id"] = item_id
+
+    model_manager = getattr(websocket.app.state, "model_manager", None)
+    if model_manager is None:
+        logger.error("[REALTIME] ModelManager absent — transcription impossible")
+        await _send_event(
+            websocket,
+            protocol.error_event("Model manager unavailable", error_type="server_error"),
+        )
+        return
+
+    try:
+        transcript = await transcribe_pcm16_24k(pcm24, model_manager)
+    except Exception as e:
+        logger.error("[REALTIME] Échec de transcription: %s", e)
+        await _send_event(
+            websocket,
+            protocol.error_event(f"Transcription failed: {e}", error_type="server_error"),
+        )
+        return
+
+    if not transcript:
+        logger.info("[REALTIME] Transcript vide — tour ignoré")
+        return
+
+    session_state["last_transcript"] = transcript
+    session_state["turn_count"] = session_state.get("turn_count", 0) + 1
+    logger.info("[REALTIME] Transcript (tour %d): '%.80s'",
+                session_state["turn_count"], transcript)
+    await _send_event(
+        websocket,
+        protocol.transcription_completed_event(item_id, transcript),
+    )
+    # Étape 5 : le relais tool call generate_chat_completion est branché ici.
