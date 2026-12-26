@@ -25,7 +25,7 @@ from src.stt.config import config as stt_config
 
 from . import protocol
 from . import tools_relay
-from .audio_bridge import synthesize_text_pcm16, transcribe_pcm16_24k
+from .audio_bridge import speak_text_over_ws, transcribe_pcm16_24k
 from .config import realtime_config
 from .vad import SileroRealtimeVAD, VAD_SPEECH_STARTED, VAD_SPEECH_STOPPED
 
@@ -380,14 +380,20 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
         logger.error("[REALTIME] ModelManager absent — résultat OWUI non prononçable")
         return
 
-    logger.info("[REALTIME] Résultat OWUI reçu (%d caractères) — synthèse...", len(text))
+    logger.info("[REALTIME] Résultat OWUI reçu (%d caractères) — file TTS phrase par phrase...", len(text))
     item_id = protocol.new_id("item")
     response_id = protocol.new_id("resp")
 
     try:
-        pcm = await synthesize_text_pcm16(
+        # File XTTS partagée : split en phrases → synthèse unitaire →
+        # response.audio.delta PCM 24 kHz base64 (chunks 100 ms) +
+        # response.audio_transcript.delta par phrase.
+        spoken = await speak_text_over_ws(
+            websocket.send_text,
             text,
             model_manager,
+            item_id=item_id,
+            response_id=response_id,
             voice=realtime_config.tts_voice,
             language=realtime_config.tts_language,
         )
@@ -399,14 +405,5 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
         )
         return
 
-    if not pcm:
-        return
-
-    # Texte prononcé (OWUI l'affiche) puis audio en chunks 100 ms.
-    await _send_event(websocket, protocol.audio_transcript_delta_event(
-        text, item_id=item_id, response_id=response_id,
-    ))
-    await tools_relay.send_audio_pcm(
-        websocket.send_text, pcm, item_id, response_id,
-    )
-    await _send_event(websocket, protocol.response_done_event(response_id))
+    if spoken:
+        await _send_event(websocket, protocol.response_done_event(response_id))

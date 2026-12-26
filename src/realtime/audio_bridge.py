@@ -14,13 +14,17 @@ La file TTS XTTS est branchée à l'étape suivante (mêmes principes de partage
 """
 
 import asyncio
+import base64
 import logging
 import os
+import re
 import tempfile
 import wave
-from typing import Any, Optional
+from typing import Any, Callable, List, Optional
 
 import numpy as np
+
+from . import protocol
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +186,107 @@ async def synthesize_text_pcm16(
     pcm = read_wav_as_pcm16(audio_path, target_rate=24000)
     logger.info("[REALTIME] Synthèse TTS: %.40s → %d octets PCM 24k", text, len(pcm))
     return pcm
+
+
+# ---------------------------------------------------------------------------
+# File TTS phrase par phrase (streaming 24 kHz vers OWUI)
+# ---------------------------------------------------------------------------
+
+# Découpage en phrases : ponctuation forte suivie d'un espace, ou saut de ligne.
+_SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?…])\s+|\n+")
+# Longueur maximale d'une phrase synthétisée d'un bloc (XTTS tolère 5000
+# caractères, mais des blocs plus courts latencyment meilleurs).
+_MAX_SENTENCE_CHARS = 400
+
+
+def split_sentences(text: str) -> List[str]:
+    """Découpe un texte en phrases pour la synthèse unitaire XTTS.
+
+    - Coupe sur ``. ! ? …`` suivis d'un espace, ou sur saut de ligne ;
+    - les blocs trop longs (> ``_MAX_SENTENCE_CHARS``) sont découpés aux
+      espaces les plus proches pour rester synthétisables rapidement ;
+    - les phrases vides sont éliminées.
+    """
+    if not text or not text.strip():
+        return []
+
+    raw_sentences = [s.strip() for s in _SENTENCE_BOUNDARY_RE.split(text) if s and s.strip()]
+
+    sentences: List[str] = []
+    for sentence in raw_sentences:
+        if len(sentence) <= _MAX_SENTENCE_CHARS:
+            sentences.append(sentence)
+            continue
+        # Bloc long : découpe aux espaces (gap maximal <= _MAX_SENTENCE_CHARS).
+        while len(sentence) > _MAX_SENTENCE_CHARS:
+            cut = sentence.rfind(" ", 0, _MAX_SENTENCE_CHARS)
+            if cut <= 0:
+                cut = _MAX_SENTENCE_CHARS
+            sentences.append(sentence[:cut].strip())
+            sentence = sentence[cut:].strip()
+        if sentence:
+            sentences.append(sentence)
+    return sentences
+
+
+async def speak_text_over_ws(
+    send_text: Callable,
+    text: str,
+    model_manager: Any,
+    item_id: str,
+    response_id: str,
+    voice: Optional[str] = None,
+    language: str = "fr",
+) -> int:
+    """Synthétise un texte phrase par phrase et le streame en PCM 24 kHz.
+
+    Pour chaque phrase : ``response.audio_transcript.delta`` (OWUI affiche le
+    texte) puis XTTS partagé → WAV → PCM 24 kHz → chunks ``response.audio.delta``
+    en base64 (100 ms). En fin de file : ``response.audio.done`` puis
+    ``response.audio_transcript.done``.
+
+    Args:
+        send_text: coroutine d'envoi d'un événement JSON sérialisé.
+        text: réponse du chat OWUI à prononcer.
+        model_manager: ModelManager (XTTS partagé — jamais d'instanciation).
+        item_id / response_id: identifiants du tour de réponse.
+        voice / language: voix XTTS (ex. ``fr_fr_denise``) et langue.
+
+    Returns:
+        Le nombre de phrases synthétisées.
+
+    Raises:
+        Exception: propagée de la synthèse (gérée par l'appelant qui émet un
+        événement ``error``).
+    """
+    sentences = split_sentences(text)
+    if not sentences:
+        return 0
+
+    spoken_count = 0
+    for sentence in sentences:
+        # Texte prononcé avant l'audio (OWUI l'affiche en stream).
+        await send_text(protocol.audio_transcript_delta_event(
+            sentence, item_id=item_id, response_id=response_id,
+        ).to_json())
+        pcm = await synthesize_text_pcm16(
+            sentence, model_manager, voice=voice, language=language,
+        )
+        for chunk in iter_pcm_chunks(pcm):
+            await send_text(protocol.audio_delta_event(
+                base64.b64encode(chunk).decode("ascii"),
+                item_id=item_id, response_id=response_id,
+            ).to_json())
+        spoken_count += 1
+
+    await send_text(protocol.audio_done_event(
+        item_id=item_id, response_id=response_id,
+    ).to_json())
+    await send_text(protocol.audio_transcript_done_event(
+        text.strip(), item_id=item_id, response_id=response_id,
+    ).to_json())
+    logger.info("[REALTIME] File TTS terminée: %d phrases prononcées", spoken_count)
+    return spoken_count
 
 
 # ---------------------------------------------------------------------------

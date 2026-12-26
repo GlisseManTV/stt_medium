@@ -383,7 +383,8 @@ class TestToolsRelayWsIntegration:
             return b"\x00" * AUDIO_CHUNK_BYTES_24K  # 1 chunk
 
         monkeypatch.setattr("src.realtime.routes.transcribe_pcm16_24k", fake_transcribe)
-        monkeypatch.setattr("src.realtime.routes.synthesize_text_pcm16", fake_synthesize)
+        # La file TTS (audio_bridge) et l'ack (tools_relay) sont mockés ensemble.
+        monkeypatch.setattr("src.realtime.audio_bridge.synthesize_text_pcm16", fake_synthesize)
         monkeypatch.setattr("src.realtime.tools_relay.synthesize_text_pcm16", fake_synthesize)
         ws_app.state.model_manager = MagicMock()
 

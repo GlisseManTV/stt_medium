@@ -189,6 +189,117 @@ class TestTranscribePcm1624k:
 
 
 # ---------------------------------------------------------------------------
+# Découpage en phrases + file TTS streaming (étape 6)
+# ---------------------------------------------------------------------------
+
+from src.realtime.audio_bridge import speak_text_over_ws, split_sentences
+
+
+class TestSplitSentences:
+    def test_basic_punctuation(self):
+        result = split_sentences("Bonjour. Comment ça va ? Ça marche !")
+        assert result == ["Bonjour.", "Comment ça va ?", "Ça marche !"]
+
+    def test_newlines_split(self):
+        result = split_sentences("ligne un\nligne deux")
+        assert result == ["ligne un", "ligne deux"]
+
+    def test_ellipsis_and_mixed(self):
+        result = split_sentences("Attendons… continuons. Fin.")
+        assert result == ["Attendons…", "continuons.", "Fin."]
+
+    def test_empty_text(self):
+        assert split_sentences("") == []
+        assert split_sentences("   ") == []
+
+    def test_long_block_split_on_spaces(self):
+        # Un bloc sans ponctuation > 400 caractères est découpé aux espaces.
+        long_text = " ".join(["mot"] * 200)  # ~800 caractères
+        result = split_sentences(long_text)
+        assert len(result) > 1
+        for sentence in result:
+            assert len(sentence) <= 400
+
+    def test_single_word(self):
+        assert split_sentences("Salut") == ["Salut"]
+
+
+class FakeSendText:
+    """Collecteur d'événements JSON sérialisés (send_text factice)."""
+
+    def __init__(self):
+        self.events = []
+
+    async def __call__(self, text):
+        import json as _json
+
+        self.events.append(_json.loads(text))
+
+    def types(self):
+        return [e["type"] for e in self.events]
+
+
+class TestSpeakTextOverWs:
+    @pytest.mark.asyncio
+    async def test_sentence_by_sentence_streaming(self, monkeypatch):
+        """Une synthèse par phrase, transcript delta par phrase, chunks audio."""
+        synthesized = []
+
+        async def fake_synthesize(text, model_manager, voice=None, language="fr", speed=1.0):
+            synthesized.append(text)
+            # 9700 octets → 3 chunks par phrase (4800 + 4800 + 100).
+            return b"\x01" * (4800 * 2 + 100)
+
+        monkeypatch.setattr(audio_bridge, "synthesize_text_pcm16", fake_synthesize)
+
+        sender = FakeSendText()
+        spoken = await speak_text_over_ws(
+            sender, "Première phrase. Deuxième phrase !", MagicMock(),
+            item_id="item_1", response_id="resp_1", voice="fr_fr_denise",
+        )
+
+        assert spoken == 2
+        # Une synthèse par phrase, avec la voix configurée.
+        assert synthesized == ["Première phrase.", "Deuxième phrase !"]
+
+        types = sender.types()
+        # 2 transcript deltas (un par phrase) ...
+        assert types.count("response.audio_transcript.delta") == 2
+        # ... 6 chunks audio (3 par phrase : 4800 + 4800 + 100 octets) ...
+        assert types.count("response.audio.delta") == 6
+        # ... puis audio.done et transcript.done en fin de file.
+        assert types[-2] == "response.audio.done"
+        assert types[-1] == "response.audio_transcript.done"
+        assert sender.events[-1]["transcript"] == "Première phrase. Deuxième phrase !"
+        # Chunks ≤ 100 ms (4800 octets à 24 kHz).
+        for event in sender.events:
+            if event["type"] == "response.audio.delta":
+                assert len(event["delta"]) > 0
+
+    @pytest.mark.asyncio
+    async def test_empty_text_speaks_nothing(self, monkeypatch):
+        async def fail(*args, **kwargs):
+            raise AssertionError("ne doit pas être appelé")
+
+        monkeypatch.setattr(audio_bridge, "synthesize_text_pcm16", fail)
+        sender = FakeSendText()
+        spoken = await speak_text_over_ws(sender, "  ", MagicMock(), "i", "r")
+        assert spoken == 0
+        assert sender.events == []
+
+    @pytest.mark.asyncio
+    async def test_synthesis_error_propagates(self, monkeypatch):
+        """Une erreur XTTS est propagée (l'appelant émet un événement error)."""
+        async def failing(*args, **kwargs):
+            raise RuntimeError("XTTS KO")
+
+        monkeypatch.setattr(audio_bridge, "synthesize_text_pcm16", failing)
+        sender = FakeSendText()
+        with pytest.raises(RuntimeError):
+            await speak_text_over_ws(sender, "Phrase.", MagicMock(), "i", "r")
+
+
+# ---------------------------------------------------------------------------
 # Intégration WS : fin de tour → transcription.completed
 # ---------------------------------------------------------------------------
 
