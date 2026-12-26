@@ -31,6 +31,11 @@ coqui-tts
 # faster-whisper does NOT import transformers (verified) — STT unaffected.
 # Do NOT bump without re-checking torch compatibility (see docs/DEPLOYMENT.md).
 transformers==5.17.0
+# Realtime Voice provider (/v1/realtime) — voir src/realtime/ et docs/ENV_CONFIG.md
+websockets
+silero-vad
+soxr
+numpy
 # Dev / tests
 pytest
 pytest-asyncio

@@ -1,0 +1,272 @@
+"""Schémas des événements du sous-ensemble Realtime API (OpenAI-compatible).
+
+Couvre les événements échangés entre Open WebUI (client) et notre serveur :
+
+Client → serveur :
+    session.update, input_audio_buffer.append/commit/clear,
+    conversation.item.create, response.create, response.cancel
+
+Serveur → client :
+    session.created, session.updated,
+    input_audio_buffer.speech_started/speech_stopped/committed/cleared,
+    conversation.item.input_audio_transcription.completed,
+    response.created, response.output_item.added,
+    response.function_call_arguments.done,
+    response.audio_transcript.delta/done,
+    response.audio.delta/done, response.done, error
+
+Les payloads audio sont du PCM 16 bits / 24 kHz / mono encodé en base64
+(exigence OWUI). La sérialisation est du JSON brut (``str``), conformement
+au protocole WebSocket Realtime d'OpenAI.
+"""
+
+import json
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+
+# ---------------------------------------------------------------------------
+# Noms d'événements (constantes centralisées pour éviter les typos)
+# ---------------------------------------------------------------------------
+
+# Client → serveur
+EV_SESSION_UPDATE = "session.update"
+EV_INPUT_AUDIO_APPEND = "input_audio_buffer.append"
+EV_INPUT_AUDIO_COMMIT = "input_audio_buffer.commit"
+EV_INPUT_AUDIO_CLEAR = "input_audio_buffer.clear"
+EV_CONVERSATION_ITEM_CREATE = "conversation.item.create"
+EV_RESPONSE_CREATE = "response.create"
+EV_RESPONSE_CANCEL = "response.cancel"
+
+# Serveur → client
+EV_SESSION_CREATED = "session.created"
+EV_SESSION_UPDATED = "session.updated"
+EV_SPEECH_STARTED = "input_audio_buffer.speech_started"
+EV_SPEECH_STOPPED = "input_audio_buffer.speech_stopped"
+EV_INPUT_AUDIO_COMMITTED = "input_audio_buffer.committed"
+EV_INPUT_AUDIO_CLEARED = "input_audio_buffer.cleared"
+EV_TRANSCRIPTION_COMPLETED = "conversation.item.input_audio_transcription.completed"
+EV_RESPONSE_CREATED = "response.created"
+EV_RESPONSE_OUTPUT_ITEM_ADDED = "response.output_item.added"
+EV_FUNCTION_CALL_ARGS_DONE = "response.function_call_arguments.done"
+EV_AUDIO_TRANSCRIPT_DELTA = "response.audio_transcript.delta"
+EV_AUDIO_TRANSCRIPT_DONE = "response.audio_transcript.done"
+EV_AUDIO_DELTA = "response.audio.delta"
+EV_AUDIO_DONE = "response.audio.done"
+EV_RESPONSE_DONE = "response.done"
+EV_ERROR = "error"
+
+# Tous les événements connus (utile au serveur de capture et aux tests).
+KNOWN_EVENT_TYPES = frozenset({
+    EV_SESSION_UPDATE, EV_INPUT_AUDIO_APPEND, EV_INPUT_AUDIO_COMMIT,
+    EV_INPUT_AUDIO_CLEAR, EV_CONVERSATION_ITEM_CREATE, EV_RESPONSE_CREATE,
+    EV_RESPONSE_CANCEL, EV_SESSION_CREATED, EV_SESSION_UPDATED,
+    EV_SPEECH_STARTED, EV_SPEECH_STOPPED, EV_INPUT_AUDIO_COMMITTED,
+    EV_INPUT_AUDIO_CLEARED, EV_TRANSCRIPTION_COMPLETED, EV_RESPONSE_CREATED,
+    EV_RESPONSE_OUTPUT_ITEM_ADDED, EV_FUNCTION_CALL_ARGS_DONE,
+    EV_AUDIO_TRANSCRIPT_DELTA, EV_AUDIO_TRANSCRIPT_DONE, EV_AUDIO_DELTA,
+    EV_AUDIO_DONE, EV_RESPONSE_DONE, EV_ERROR,
+})
+
+
+def new_id(prefix: str) -> str:
+    """Génère un identifiant d'objet Realtime (ex. ``resp_abc123``)."""
+    return f"{prefix}_{uuid.uuid4().hex[:24]}"
+
+
+@dataclass
+class RealtimeEvent:
+    """Événement Realtime générique : ``{"type": ..., ...champs}``.
+
+    Sérialisation : fusion de ``type`` et du dictionnaire ``payload`` — le
+    résultat est directement le format JSON attendu par OWUI.
+    """
+
+    type: str
+    payload: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Dictionnaire complet prêt pour ``json.dumps``."""
+        event = {"type": self.type}
+        event.update(self.payload)
+        return event
+
+    def to_json(self) -> str:
+        """Sérialisation JSON du événement (UTF-8, ensure_ascii=False)."""
+        return json.dumps(self.to_dict(), ensure_ascii=False)
+
+
+def parse_event(raw: Any) -> Optional[RealtimeEvent]:
+    """Parse une trame WS en événement, ou ``None`` si invalide.
+
+    Accepte ``str`` ou ``bytes``. Retourne ``None`` pour du JSON non-objet
+    ou sans champ ``type`` — l'appelant journalise et ignore.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(data, dict) or "type" not in data:
+        return None
+    payload = {k: v for k, v in data.items() if k != "type"}
+    return RealtimeEvent(type=data["type"], payload=payload)
+
+
+# ---------------------------------------------------------------------------
+# Constructeurs d'événements serveur (fabrication typée)
+# ---------------------------------------------------------------------------
+
+def session_created_event(session_id: str, model: str,
+                          session_config: Optional[Dict[str, Any]] = None) -> RealtimeEvent:
+    """``session.created`` — envoyé à l'ouverture de la connexion."""
+    session: Dict[str, Any] = {
+        "id": session_id,
+        "object": "realtime.session",
+        "model": model,
+        "modalities": ["text", "audio"],
+    }
+    if session_config:
+        session.update(session_config)
+    return RealtimeEvent(EV_SESSION_CREATED, {"session": session})
+
+
+def session_updated_event(session_config: Dict[str, Any]) -> RealtimeEvent:
+    """``session.updated`` — accusé de réception d'un ``session.update``."""
+    return RealtimeEvent(EV_SESSION_UPDATED, {"session": session_config})
+
+
+def speech_started_event(item_id: str, audio_start_ms: int = 0) -> RealtimeEvent:
+    """``input_audio_buffer.speech_started`` — VAD : début de parole."""
+    return RealtimeEvent(EV_SPEECH_STARTED, {
+        "item_id": item_id,
+        "audio_start_ms": audio_start_ms,
+    })
+
+
+def speech_stopped_event(item_id: str, audio_end_ms: int = 0) -> RealtimeEvent:
+    """``input_audio_buffer.speech_stopped`` — VAD : fin de parole."""
+    return RealtimeEvent(EV_SPEECH_STOPPED, {
+        "item_id": item_id,
+        "audio_end_ms": audio_end_ms,
+    })
+
+
+def input_audio_committed_event(item_id: str) -> RealtimeEvent:
+    """``input_audio_buffer.committed`` — buffer audio figé."""
+    return RealtimeEvent(EV_INPUT_AUDIO_COMMITTED, {"item_id": item_id})
+
+
+def input_audio_cleared_event() -> RealtimeEvent:
+    """``input_audio_buffer.cleared`` — buffer audio annulé."""
+    return RealtimeEvent(EV_INPUT_AUDIO_CLEARED, {})
+
+
+def transcription_completed_event(item_id: str, transcript: str) -> RealtimeEvent:
+    """``conversation.item.input_audio_transcription.completed``.
+
+    Le transcript Whisper est ajouté au chat par OWUI.
+    """
+    return RealtimeEvent(EV_TRANSCRIPTION_COMPLETED, {
+        "item_id": item_id,
+        "content_index": 0,
+        "transcript": transcript,
+    })
+
+
+def response_created_event(response_id: str) -> RealtimeEvent:
+    """``response.created`` — début d'un tour de réponse."""
+    return RealtimeEvent(EV_RESPONSE_CREATED, {
+        "response": {"id": response_id, "object": "realtime.response", "status": "in_progress"},
+    })
+
+
+def function_call_args_done_event(call_id: str, name: str, arguments: str,
+                                  item_id: Optional[str] = None,
+                                  response_id: Optional[str] = None) -> RealtimeEvent:
+    """``response.function_call_arguments.done`` — tool call complet.
+
+    Utilisé pour déléguer la vraie question à OWUI via l'outil
+    ``generate_chat_completion`` (``arguments`` = JSON string, ex.
+    ``{"prompt": "<transcript>"}``).
+    """
+    return RealtimeEvent(EV_FUNCTION_CALL_ARGS_DONE, {
+        "call_id": call_id,
+        "item_id": item_id or new_id("item"),
+        "response_id": response_id or new_id("resp"),
+        "output_index": 0,
+        "name": name,
+        "arguments": arguments,
+    })
+
+
+def audio_transcript_delta_event(delta: str, item_id: Optional[str] = None,
+                                 response_id: Optional[str] = None) -> RealtimeEvent:
+    """``response.audio_transcript.delta`` — texte prononcé (affiché par OWUI)."""
+    return RealtimeEvent(EV_AUDIO_TRANSCRIPT_DELTA, {
+        "item_id": item_id or new_id("item"),
+        "response_id": response_id or new_id("resp"),
+        "content_index": 0,
+        "output_index": 0,
+        "delta": delta,
+    })
+
+
+def audio_transcript_done_event(transcript: str, item_id: Optional[str] = None,
+                                response_id: Optional[str] = None) -> RealtimeEvent:
+    """``response.audio_transcript.done`` — transcript complet de la réponse."""
+    return RealtimeEvent(EV_AUDIO_TRANSCRIPT_DONE, {
+        "item_id": item_id or new_id("item"),
+        "response_id": response_id or new_id("resp"),
+        "content_index": 0,
+        "output_index": 0,
+        "transcript": transcript,
+    })
+
+
+def audio_delta_event(audio_b64: str, item_id: Optional[str] = None,
+                      response_id: Optional[str] = None) -> RealtimeEvent:
+    """``response.audio.delta`` — chunk PCM 24 kHz mono en base64."""
+    return RealtimeEvent(EV_AUDIO_DELTA, {
+        "item_id": item_id or new_id("item"),
+        "response_id": response_id or new_id("resp"),
+        "content_index": 0,
+        "output_index": 0,
+        "delta": audio_b64,
+    })
+
+
+def audio_done_event(item_id: Optional[str] = None,
+                     response_id: Optional[str] = None) -> RealtimeEvent:
+    """``response.audio.done`` — fin du flux audio d'une réponse."""
+    return RealtimeEvent(EV_AUDIO_DONE, {
+        "item_id": item_id or new_id("item"),
+        "response_id": response_id or new_id("resp"),
+        "content_index": 0,
+        "output_index": 0,
+    })
+
+
+def response_done_event(response_id: Optional[str] = None) -> RealtimeEvent:
+    """``response.done`` — fin d'un tour de réponse complet."""
+    return RealtimeEvent(EV_RESPONSE_DONE, {
+        "response": {"id": response_id or new_id("resp"), "object": "realtime.response",
+                     "status": "completed"},
+    })
+
+
+def error_event(message: str, error_type: str = "server_error",
+                code: Optional[str] = None, param: Optional[str] = None) -> RealtimeEvent:
+    """``error`` — format OpenAI : ``{"error": {"type", "message", ...}}``."""
+    error: Dict[str, Any] = {"type": error_type, "message": message}
+    if code is not None:
+        error["code"] = code
+    if param is not None:
+        error["param"] = param
+    return RealtimeEvent(EV_ERROR, {"error": error})

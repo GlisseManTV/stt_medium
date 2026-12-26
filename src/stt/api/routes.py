@@ -1567,6 +1567,15 @@ def _supported_models() -> list[dict]:
             "owned_by": "stt-tts-server",
         },
         {
+            # Voice Model du provider Realtime (OWUI → Paramètres Audio →
+            # Temps réel → Voice Model). Servie même si REALTIME_ENABLED=false
+            # (le modèle est listé, l'endpoint WS reste désactivé).
+            "id": "stt-realtime",
+            "object": "model",
+            "created": 1709678400,
+            "owned_by": "stt-tts-server",
+        },
+        {
             "id": "tts-1",
             "object": "model",
             "created": 1686647400,

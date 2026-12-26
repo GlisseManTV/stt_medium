@@ -137,6 +137,14 @@ async def lifespan(app: FastAPI):
     """Load the models at startup and initialize the ModelManager."""
     from src.core.model_manager import ModelManager, ModelType
     from src.tts.engine import TTSEngine
+    from src.realtime.config import realtime_config
+
+    logger.info(
+        "[REALTIME] Endpoint /v1/realtime: %s (mode=%s, vad_silence=%dms)",
+        "ACTIVÉ" if realtime_config.enabled else "désactivé (REALTIME_ENABLED=false)",
+        realtime_config.mode,
+        realtime_config.vad_silence_ms,
+    )
 
     default_model = (
         ModelType.STT if config.default_model.strip().lower() == "stt" else ModelType.TTS
@@ -218,6 +226,17 @@ async def openai_validation_exception_handler(request: Request, exc: RequestVali
 
 
 app.include_router(router)
+
+# Realtime Voice provider — montage CONDITIONNEL : le router WebSocket
+# /v1/realtime n'existe que si REALTIME_ENABLED=true (défaut false → zéro
+# régression possible sur le comportement existant).
+from src.realtime.config import realtime_config as _realtime_config
+
+if _realtime_config.enabled:
+    from src.realtime.routes import realtime_router
+
+    app.include_router(realtime_router)
+    logger.info("[REALTIME] Router /v1/realtime monté")
 
 
 if __name__ == "__main__":
