@@ -24,7 +24,8 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from src.stt.config import config as stt_config
 
 from . import protocol
-from .audio_bridge import transcribe_pcm16_24k
+from . import tools_relay
+from .audio_bridge import synthesize_text_pcm16, transcribe_pcm16_24k
 from .config import realtime_config
 from .vad import SileroRealtimeVAD, VAD_SPEECH_STARTED, VAD_SPEECH_STOPPED
 
@@ -196,13 +197,14 @@ async def _handle_client_event(websocket: WebSocket, session_state: dict,
     elif event_type == protocol.EV_INPUT_AUDIO_CLEAR:
         await _handle_audio_clear(websocket, session_state)
 
+    elif event_type == protocol.EV_CONVERSATION_ITEM_CREATE:
+        await _handle_conversation_item_create(websocket, session_state, event)
+
     elif event_type in (
-        protocol.EV_CONVERSATION_ITEM_CREATE,
         protocol.EV_RESPONSE_CREATE,
         protocol.EV_RESPONSE_CANCEL,
     ):
-        # Handlers branchés aux étapes 4 à 7 (transcription, tool relay,
-        # synthèse). Journalisés au niveau debug pour ne pas noyer les logs.
+        # Handlers branchés aux étapes 6 à 7 (file TTS, machine à états).
         logger.debug("[REALTIME] Événement en attente de handler: %s", event_type)
 
     else:
@@ -354,4 +356,57 @@ async def _transcribe_pending_audio(websocket: WebSocket, session_state: dict) -
         websocket,
         protocol.transcription_completed_event(item_id, transcript),
     )
-    # Étape 5 : le relais tool call generate_chat_completion est branché ici.
+    # Relais V1 : ack TTS « je regarde » puis tool call generate_chat_completion
+    # vers OWUI (qui exécute le chat avec système, outils, RAG, historique).
+    await tools_relay.relay_transcript_to_owui(websocket, session_state, transcript)
+
+
+async def _handle_conversation_item_create(websocket: WebSocket, session_state: dict,
+                                           event: protocol.RealtimeEvent) -> None:
+    """``conversation.item.create`` — résultat du chat OWUI à prononcer.
+
+    OWUI renvoie le résultat de ``generate_chat_completion`` (modèle de chat +
+    outils + RAG) dans un bloc ``conversation.item.create``. Le texte est
+    synthétisé via le XTTS partagé puis streamé en PCM 24 kHz. (Le découpage
+    en phrases sera branché à l'étape 6.)
+    """
+    text = tools_relay.extract_tool_result_text(event)
+    if not text:
+        logger.debug("[REALTIME] conversation.item.create sans texte exploitable — ignoré")
+        return
+
+    model_manager = getattr(websocket.app.state, "model_manager", None)
+    if model_manager is None:
+        logger.error("[REALTIME] ModelManager absent — résultat OWUI non prononçable")
+        return
+
+    logger.info("[REALTIME] Résultat OWUI reçu (%d caractères) — synthèse...", len(text))
+    item_id = protocol.new_id("item")
+    response_id = protocol.new_id("resp")
+
+    try:
+        pcm = await synthesize_text_pcm16(
+            text,
+            model_manager,
+            voice=realtime_config.tts_voice,
+            language=realtime_config.tts_language,
+        )
+    except Exception as e:
+        logger.error("[REALTIME] Échec de synthèse du résultat OWUI: %s", e)
+        await _send_event(
+            websocket,
+            protocol.error_event(f"TTS failed: {e}", error_type="server_error"),
+        )
+        return
+
+    if not pcm:
+        return
+
+    # Texte prononcé (OWUI l'affiche) puis audio en chunks 100 ms.
+    await _send_event(websocket, protocol.audio_transcript_delta_event(
+        text, item_id=item_id, response_id=response_id,
+    ))
+    await tools_relay.send_audio_pcm(
+        websocket.send_text, pcm, item_id, response_id,
+    )
+    await _send_event(websocket, protocol.response_done_event(response_id))

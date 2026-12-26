@@ -1,0 +1,447 @@
+"""Tests du relais tool call ``generate_chat_completion`` (src/realtime/tools_relay.py).
+
+Couvre : extraction du résultat OWUI (``conversation.item.create``), émission
+``response.function_call_arguments.done``, ack TTS « je regarde » prononcé via
+le modèle partagé (XTTS mocké), streaming de chunks PCM, et flux WS bout-en-bout
+mocké (transcript → ack → tool call → résultat → audio).
+"""
+
+import base64
+import json
+import math
+import struct
+import wave
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from src.realtime import protocol, tools_relay
+from src.realtime.audio_bridge import (
+    AUDIO_CHUNK_BYTES_24K,
+    read_wav_as_pcm16,
+    synthesize_text_pcm16,
+)
+from src.realtime.tools_relay import (
+    TOOL_NAME,
+    emit_tool_call,
+    extract_tool_result_text,
+    relay_transcript_to_owui,
+    send_audio_pcm,
+    speak_ack,
+)
+
+
+# ---------------------------------------------------------------------------
+# Aides
+# ---------------------------------------------------------------------------
+
+class FakeWebSocket:
+    """Faux WebSocket capturant les événements envoyés (send_text)."""
+
+    def __init__(self, model_manager=None):
+        self.sent = []
+        self.app = SimpleNamespace(
+            state=SimpleNamespace(model_manager=model_manager or MagicMock())
+        )
+
+    async def send_text(self, text):
+        self.sent.append(json.loads(text))
+
+    def types(self):
+        return [event["type"] for event in self.sent]
+
+
+def _make_wav(path, rate=24000, duration_ms=100, channels=1):
+    """Écrit un WAV PCM 16 bits de test."""
+    n_samples = rate * duration_ms // 1000
+    samples = (np.sin(np.arange(n_samples) * 0.1) * 8000).astype("<i2")
+    if channels == 2:
+        samples = np.stack([samples, samples], axis=1).reshape(-1)
+    with wave.open(path, "wb") as wav_file:
+        wav_file.setnchannels(channels)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(rate)
+        wav_file.writeframes(samples.tobytes())
+
+
+# ---------------------------------------------------------------------------
+# extract_tool_result_text
+# ---------------------------------------------------------------------------
+
+class TestExtractToolResult:
+    def test_content_text_blocks(self):
+        event = protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {
+            "item": {"type": "message", "content": [{"type": "text", "text": "Il fait sunny."}]},
+        })
+        assert extract_tool_result_text(event) == "Il fait sunny."
+
+    def test_content_transcript_key(self):
+        event = protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {
+            "item": {"content": [{"transcript": "réponse vocale"}]},
+        })
+        assert extract_tool_result_text(event) == "réponse vocale"
+
+    def test_function_call_output(self):
+        event = protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {
+            "item": {"type": "function_call_output", "output": "résultat brut"},
+        })
+        assert extract_tool_result_text(event) == "résultat brut"
+
+    def test_multiple_blocks_joined(self):
+        event = protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {
+            "item": {"content": [{"text": "A"}, {"text": "B"}]},
+        })
+        assert extract_tool_result_text(event) == "A\nB"
+
+    def test_no_text_returns_none(self):
+        event = protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {
+            "item": {"content": []},
+        })
+        assert extract_tool_result_text(event) is None
+
+    def test_missing_item_returns_none(self):
+        event = protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {})
+        assert extract_tool_result_text(event) is None
+
+
+# ---------------------------------------------------------------------------
+# send_audio_pcm : découpage en chunks 100 ms
+# ---------------------------------------------------------------------------
+
+class TestSendAudioPcm:
+    @pytest.mark.asyncio
+    async def test_chunks_and_done_event(self):
+        pcm = b"\x00" * (AUDIO_CHUNK_BYTES_24K * 2 + 100)  # 2 chunks + restant
+        ws = FakeWebSocket()
+        await send_audio_pcm(ws.send_text, pcm, "item_1", "resp_1")
+
+        deltas = [e for e in ws.sent if e["type"] == "response.audio.delta"]
+        dones = [e for e in ws.sent if e["type"] == "response.audio.done"]
+        assert len(deltas) == 3
+        assert len(dones) == 1
+        # Les chunks reconstitués = PCM d'origine.
+        reconstructed = b"".join(base64.b64decode(d["delta"]) for d in deltas)
+        assert reconstructed == pcm
+        assert deltas[0]["item_id"] == "item_1"
+        assert deltas[0]["response_id"] == "resp_1"
+
+    @pytest.mark.asyncio
+    async def test_chunk_size_within_50_100ms(self):
+        pcm = b"\x01" * (AUDIO_CHUNK_BYTES_24K * 5)
+        ws = FakeWebSocket()
+        await send_audio_pcm(ws.send_text, pcm, "i", "r")
+        deltas = [e for e in ws.sent if e["type"] == "response.audio.delta"]
+        for delta in deltas:
+            n_bytes = len(base64.b64decode(delta["delta"]))
+            assert 0 < n_bytes <= AUDIO_CHUNK_BYTES_24K
+            # 4800 octets = 100 ms à 24 kHz — fourchette OWUI 50-100 ms respectée.
+            assert n_bytes <= 24000 * 100 // 1000 * 2
+
+
+# ---------------------------------------------------------------------------
+# emit_tool_call
+# ---------------------------------------------------------------------------
+
+class TestEmitToolCall:
+    @pytest.mark.asyncio
+    async def test_function_call_arguments_done(self):
+        ws = FakeWebSocket()
+        session = {"current_item_id": "item_42"}
+        await emit_tool_call(ws, session, "quel temps il fait ?")
+
+        assert len(ws.sent) == 1
+        event = ws.sent[0]
+        assert event["type"] == "response.function_call_arguments.done"
+        assert event["name"] == TOOL_NAME == "generate_chat_completion"
+        assert json.loads(event["arguments"]) == {"prompt": "quel temps il fait ?"}
+        assert event["call_id"].startswith("call_")
+        assert event["item_id"] == "item_42"
+
+
+# ---------------------------------------------------------------------------
+# speak_ack : « je regarde » prononcé via le XTTS partagé (mocké)
+# ---------------------------------------------------------------------------
+
+class TestSpeakAck:
+    @pytest.mark.asyncio
+    async def test_ack_pronounced_with_shared_model(self, monkeypatch):
+        async def fake_synthesize(text, model_manager, voice=None, language="fr", speed=1.0):
+            assert text == "je regarde"
+            assert voice == "fr_fr_denise"  # voix configurée (REALTIME_TTS_VOICE)
+            return b"\x02\x00" * 2400  # 100 ms de PCM factice
+
+        monkeypatch.setattr(tools_relay, "synthesize_text_pcm16", fake_synthesize)
+
+        ws = FakeWebSocket()
+        emitted = await speak_ack(ws, {"current_item_id": "item_1"})
+        assert emitted is True
+
+        types = ws.types()
+        assert types[0] == "response.audio_transcript.delta"
+        assert ws.sent[0]["delta"] == "je regarde"
+        assert "response.audio.delta" in types
+        assert types[-1] == "response.audio.done"
+
+    @pytest.mark.asyncio
+    async def test_ack_empty_config_skips(self, monkeypatch):
+        monkeypatch.setattr(tools_relay.realtime_config, "tool_ack", "")
+        ws = FakeWebSocket()
+        assert await speak_ack(ws, {}) is False
+        assert ws.sent == []
+
+    @pytest.mark.asyncio
+    async def test_ack_synthesis_failure_does_not_block(self, monkeypatch):
+        async def failing_synthesize(*args, **kwargs):
+            raise RuntimeError("XTTS KO")
+
+        monkeypatch.setattr(tools_relay, "synthesize_text_pcm16", failing_synthesize)
+        ws = FakeWebSocket()
+        # Best-effort : False, mais aucune exception propagée.
+        assert await speak_ack(ws, {}) is False
+
+
+# ---------------------------------------------------------------------------
+# relay_transcript_to_owui : ack + tool call enchaînés
+# ---------------------------------------------------------------------------
+
+class TestRelayTranscript:
+    @pytest.mark.asyncio
+    async def test_ack_then_tool_call(self, monkeypatch):
+        async def fake_synthesize(*args, **kwargs):
+            return b"\x00" * 4800
+
+        monkeypatch.setattr(tools_relay, "synthesize_text_pcm16", fake_synthesize)
+        ws = FakeWebSocket()
+        await relay_transcript_to_owui(ws, {"current_item_id": "item_7"}, "bonjour ?")
+
+        types = ws.types()
+        # 1) ack : transcript delta + audio delta + audio done
+        assert types[0] == "response.audio_transcript.delta"
+        assert "response.audio.done" in types
+        # 2) tool call en dernier.
+        assert types[-1] == "response.function_call_arguments.done"
+        assert json.loads(ws.sent[-1]["arguments"]) == {"prompt": "bonjour ?"}
+
+
+# ---------------------------------------------------------------------------
+# synthesize_text_pcm16 / read_wav_as_pcm16 (XTTS mocké, vrai WAV tmp)
+# ---------------------------------------------------------------------------
+
+class FakeTTSEngine:
+    def __init__(self, wav_path):
+        self.wav_path = wav_path
+        self.calls = []
+
+    async def synthesize(self, text, language="fr", speaker_wav=None, speed=1.0, voice=None):
+        self.calls.append({"text": text, "voice": voice, "language": language})
+        return {"audio_path": self.wav_path, "duration": 0.1}
+
+
+class FakeManager:
+    def __init__(self, engine):
+        self.engine = engine
+        self.model_types = []
+
+    async def process_request(self, model_type, request_func, evict_on_oom=False):
+        self.model_types.append(model_type)
+        return await request_func(self.engine)
+
+
+class TestSynthesizeTextPcm16:
+    @pytest.mark.asyncio
+    async def test_uses_shared_tts_model_type(self, tmp_path, monkeypatch):
+        from src.core.model_manager import ModelType
+
+        wav_path = str(tmp_path / "out.wav")
+        _make_wav(wav_path, rate=24000, duration_ms=100)
+        engine = FakeTTSEngine(wav_path)
+        manager = FakeManager(engine)
+
+        pcm = await synthesize_text_pcm16("salut", manager, voice="fr_fr_denise")
+        # PCM 24 kHz 16 bits mono : 100 ms → 4800 octets.
+        assert len(pcm) == 4800
+        assert manager.model_types == [ModelType.TTS]
+        assert engine.calls[0]["voice"] == "fr_fr_denise"
+
+    @pytest.mark.asyncio
+    async def test_resamples_non_24k_wav(self, tmp_path):
+        wav_path = str(tmp_path / "out16k.wav")
+        _make_wav(wav_path, rate=16000, duration_ms=1000)
+        manager = FakeManager(FakeTTSEngine(wav_path))
+
+        pcm = await synthesize_text_pcm16("test", manager)
+        # 1000 ms à 24 kHz ≈ 48000 octets (±tolérance resample).
+        assert abs(len(pcm) - 48000) < 200
+
+    @pytest.mark.asyncio
+    async def test_missing_audio_file_raises(self, tmp_path):
+        engine = FakeTTSEngine(str(tmp_path / "absent.wav"))
+        manager = FakeManager(engine)
+        with pytest.raises(RuntimeError):
+            await synthesize_text_pcm16("test", manager)
+
+    @pytest.mark.asyncio
+    async def test_empty_text_returns_empty(self):
+        manager = FakeManager(FakeTTSEngine("x"))
+        assert await synthesize_text_pcm16("   ", manager) == b""
+
+    @pytest.mark.asyncio
+    async def test_requires_manager(self):
+        with pytest.raises(RuntimeError):
+            await synthesize_text_pcm16("test", None)
+
+
+class TestReadWavAsPcm16:
+    def test_24k_roundtrip(self, tmp_path):
+        wav_path = str(tmp_path / "a.wav")
+        _make_wav(wav_path, rate=24000, duration_ms=200)
+        pcm = read_wav_as_pcm16(wav_path)
+        assert len(pcm) == 24000 * 200 // 1000 * 2
+
+    def test_stereo_downmixed_to_mono(self, tmp_path):
+        wav_path = str(tmp_path / "stereo.wav")
+        _make_wav(wav_path, rate=24000, duration_ms=100, channels=2)
+        pcm = read_wav_as_pcm16(wav_path)
+        # 100 ms stéréo → 100 ms mono après downmix.
+        assert len(pcm) == 24000 * 100 // 1000 * 2
+
+    def test_invalid_sample_width_raises(self, tmp_path):
+        wav_path = str(tmp_path / "bad.wav")
+        with wave.open(wav_path, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(1)  # 8 bits — invalide
+            wav_file.setframerate(24000)
+            wav_file.writeframes(b"\x00" * 100)
+        with pytest.raises(ValueError):
+            read_wav_as_pcm16(wav_path)
+
+
+# ---------------------------------------------------------------------------
+# Intégration WS bout-en-bout (mockée) : transcript → ack → tool call → résultat
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def ws_app():
+    from src.realtime.routes import realtime_router
+
+    fastapi_app = FastAPI()
+    fastapi_app.include_router(realtime_router)
+    return fastapi_app
+
+
+@pytest.fixture()
+def ws_api_key(monkeypatch):
+    from src.stt.config import config as stt_config
+
+    monkeypatch.setattr(stt_config, "api_key", "relay-ws-key")
+    return "relay-ws-key"
+
+
+@pytest.fixture()
+def speech_stopped_vad(monkeypatch):
+    """Faux VAD émettant un speech_stopped au premier process()."""
+    import src.realtime.routes as routes_module
+    from src.realtime import vad as vad_module
+
+    class ScriptedVAD:
+        def __init__(self, **kwargs):
+            self.script = [vad_module.VadTurnEvent(
+                vad_module.VAD_SPEECH_STOPPED, np.zeros(4800, dtype="<i2").tobytes()
+            )]
+
+        def push(self, pcm):
+            pass
+
+        def process(self):
+            return [self.script.pop(0)] if self.script else []
+
+        def force_stop(self):
+            return None
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(routes_module, "SileroRealtimeVAD", lambda **kwargs: ScriptedVAD())
+
+
+class TestToolsRelayWsIntegration:
+    def test_full_turn_mocked(self, ws_app, speech_stopped_vad, ws_api_key, monkeypatch):
+        """Fin de tour → transcription → ack → tool call → résultat OWUI → audio."""
+        # Transcription mockée.
+        async def fake_transcribe(pcm24, model_manager, language=None):
+            return "quel est la capitale de France ?"
+
+        # Synthèse TTS mockée (ack + résultat).
+        synthesized = []
+
+        async def fake_synthesize(text, model_manager, voice=None, language="fr", speed=1.0):
+            synthesized.append(text)
+            return b"\x00" * AUDIO_CHUNK_BYTES_24K  # 1 chunk
+
+        monkeypatch.setattr("src.realtime.routes.transcribe_pcm16_24k", fake_transcribe)
+        monkeypatch.setattr("src.realtime.routes.synthesize_text_pcm16", fake_synthesize)
+        monkeypatch.setattr("src.realtime.tools_relay.synthesize_text_pcm16", fake_synthesize)
+        ws_app.state.model_manager = MagicMock()
+
+        with TestClient(ws_app) as client:
+            with client.websocket_connect(
+                "/v1/realtime", headers={"Authorization": f"Bearer {ws_api_key}"}
+            ) as ws:
+                json.loads(ws.receive_text())  # session.created
+
+                # 1) Fin de tour détectée par le VAD.
+                ws.send_text(json.dumps({
+                    "type": "input_audio_buffer.append", "audio": "AAA=",
+                }))
+                assert json.loads(ws.receive_text())["type"] == "input_audio_buffer.speech_stopped"
+
+                # 2) Transcript whisper.
+                completed = json.loads(ws.receive_text())
+                assert completed["type"] == "conversation.item.input_audio_transcription.completed"
+                assert completed["transcript"] == "quel est la capitale de France ?"
+
+                # 3) Ack « je regarde » prononcé (transcript delta + audio).
+                ack_delta = json.loads(ws.receive_text())
+                assert ack_delta["type"] == "response.audio_transcript.delta"
+                assert ack_delta["delta"] == "je regarde"
+                # Consomme les chunks audio de l'ack jusqu'au done.
+                while True:
+                    event = json.loads(ws.receive_text())
+                    if event["type"] == "response.audio.done":
+                        break
+
+                # 4) Tool call généré vers OWUI.
+                tool_call = json.loads(ws.receive_text())
+                assert tool_call["type"] == "response.function_call_arguments.done"
+                assert tool_call["name"] == "generate_chat_completion"
+                assert json.loads(tool_call["arguments"]) == {
+                    "prompt": "quel est la capitale de France ?"
+                }
+
+                # 5) OWUI renvoie le résultat du chat → on le prononce.
+                ws.send_text(json.dumps({
+                    "type": "conversation.item.create",
+                    "item": {"content": [{"type": "text", "text": "Paris."}]},
+                }))
+                result_delta = json.loads(ws.receive_text())
+                assert result_delta["type"] == "response.audio_transcript.delta"
+                assert result_delta["delta"] == "Paris."
+                # Chunks audio + done + response.done.
+                seen_audio = False
+                seen_response_done = False
+                for _ in range(10):
+                    event = json.loads(ws.receive_text())
+                    if event["type"] == "response.audio.delta":
+                        seen_audio = True
+                    elif event["type"] == "response.done":
+                        seen_response_done = True
+                        break
+                assert seen_audio and seen_response_done
+
+        # La synthèse a bien été appelée pour l'ack ET pour le résultat.
+        assert "je regarde" in synthesized
+        assert "Paris." in synthesized

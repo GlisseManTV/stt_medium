@@ -99,6 +99,92 @@ def resample_24k_to_16k(pcm: bytes) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# Streaming audio vers le client (chunks PCM 24 kHz base64)
+# ---------------------------------------------------------------------------
+
+# Taille de chunk envoyée à OWUI : 100 ms de PCM 24 kHz mono 16 bits
+# (4800 octets) — dans la fourchette recommandée 50-100 ms.
+AUDIO_CHUNK_MS = 100
+AUDIO_CHUNK_BYTES_24K = 24000 * AUDIO_CHUNK_MS // 1000 * 2  # 4800 octets
+
+
+def iter_pcm_chunks(pcm: bytes, chunk_bytes: int = AUDIO_CHUNK_BYTES_24K):
+    """Découpe du PCM en chunks de ``chunk_bytes`` (dernier chunk inclus)."""
+    for offset in range(0, len(pcm), chunk_bytes):
+        yield pcm[offset:offset + chunk_bytes]
+
+
+def read_wav_as_pcm16(path: str, target_rate: int = 24000) -> bytes:
+    """Lit un fichier WAV en PCM 16 bits mono à ``target_rate`` Hz.
+
+    XTTS-v2 sort nativement du 24 kHz (aucun resample attendu) ; si le WAV a
+    une autre fréquence (cas limite), un resample est appliqué.
+    """
+    with wave.open(path, "rb") as wav_file:
+        n_channels = wav_file.getnchannels()
+        sampwidth = wav_file.getsampwidth()
+        framerate = wav_file.getframerate()
+        pcm = wav_file.readframes(wav_file.getnframes())
+
+    if sampwidth != 2:
+        raise ValueError(f"WAV attendu en PCM 16 bits, reçu {sampwidth * 8} bits")
+
+    # Mono attendu ; si stéréo, on prend le canal gauche.
+    if n_channels > 1:
+        samples = np.frombuffer(pcm, dtype="<i2").reshape(-1, n_channels)
+        pcm = samples[:, 0].tobytes()
+
+    if framerate != target_rate:
+        pcm = resample_pcm16(pcm, framerate, target_rate)
+    return pcm
+
+
+async def synthesize_text_pcm16(
+    text: str,
+    model_manager: Any,
+    voice: Optional[str] = None,
+    language: str = "fr",
+    speed: float = 1.0,
+) -> bytes:
+    """Synthétise un texte via le XTTS PARTAGÉ → PCM 24 kHz mono.
+
+    Passe par ``model_manager.process_request(ModelType.TTS, ...)`` : le swap,
+    la file et l'éviction OOM sont gérés par le manager — le modèle n'est jamais
+    instancié ici. La résolution de la voix (``fr_fr_denise`` par défaut) suit
+    la logique existante de ``TTSEngine.synthesize(voice=...)``.
+
+    Returns:
+        PCM 16 bits / 24 kHz / mono (bytes).
+    """
+    if model_manager is None:
+        raise RuntimeError("ModelManager indisponible pour la synthèse")
+    text = (text or "").strip()
+    if not text:
+        return b""
+
+    from src.core.model_manager import ModelType
+
+    async def _request(engine: Any) -> dict:
+        return await engine.synthesize(
+            text=text,
+            language=language,
+            speed=speed,
+            voice=voice,
+        )
+
+    # evict_on_oom : en cas d'OOM CUDA, le manager décharge STT puis réessaie
+    # (même stratégie que l'endpoint TTS batch existant).
+    result = await model_manager.process_request(ModelType.TTS, _request, evict_on_oom=True)
+    audio_path = result.get("audio_path") if isinstance(result, dict) else None
+    if not audio_path or not os.path.exists(audio_path):
+        raise RuntimeError(f"Synthèse TTS sans fichier audio produit: {result!r}")
+
+    pcm = read_wav_as_pcm16(audio_path, target_rate=24000)
+    logger.info("[REALTIME] Synthèse TTS: %.40s → %d octets PCM 24k", text, len(pcm))
+    return pcm
+
+
+# ---------------------------------------------------------------------------
 # Transcription Whisper (modèle partagé via le ModelManager)
 # ---------------------------------------------------------------------------
 
