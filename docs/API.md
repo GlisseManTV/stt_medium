@@ -27,6 +27,7 @@ The STT Whisper API exposes REST endpoints for audio file transcription (STT) an
 | `/v1/audio/voices` | `GET` | 🌐 Public | ✅ Compatible | List TTS voices (alias of `/tts/voices` — used by Open WebUI to populate the TTS voice dropdown) |
 | `/v1/audio/models` | `GET` | 🌐 Public | ✅ Compatible | List models (alias of `/v1/models` — used by Open WebUI for model discovery) |
 | `/v1/models` | `GET` | 🌐 Public | ✅ Compatible | List models in the OpenAI format `{"object": "list", "data": [...]}` |
+| `/v1/realtime` | `WS` | 🔒 Protected | ✅ Realtime API subset | Realtime Voice provider for Open WebUI (VAD → Whisper → tool call → XTTS). Mounted only when `REALTIME_ENABLED=true` |
 
 **Why are discovery endpoints public?** Open WebUI queries the model/voice lists without sending credentials (a known behavior). Blocking them with 401 makes model/voice discovery fail in Open WebUI. These endpoints only expose non-sensitive metadata (model IDs, voice file names), so they are left public; any endpoint that consumes GPU resources (speech, transcription, translation) stays protected.
 
@@ -676,6 +677,99 @@ curl -X GET http://localhost:9200/version
 
 ---
 
+## Endpoint: `WS /v1/realtime` (Realtime Voice provider)
+
+> [!IMPORTANT]
+> **Disabled by default.** The WebSocket endpoint is mounted only when `REALTIME_ENABLED=true` (see `docs/ENV_CONFIG.md`). With the default `false`, the server behaves exactly as before — zero regression.
+
+WebSocket endpoint implementing a subset of the OpenAI Realtime API, designed as the **Realtime provider of Open WebUI**: this server listens (server-side Silero VAD), transcribes (shared Whisper, resampled 24 kHz → 16 kHz), delegates the real question to Open WebUI via the `generate_chat_completion` tool (which keeps OWUI's chat model, tools, RAG and history), then speaks the result with the shared XTTS-v2.
+
+### Handshake & authentication
+
+- **URL**: `ws://<host>:9200/v1/realtime?model=stt-realtime`
+- **Auth**: `Authorization: Bearer <API_KEY>` header (same key as the REST endpoints, `hmac.compare_digest`). `X-API-Key` is also accepted. If the server has no `API_KEY` configured, any placeholder is accepted (local server).
+- On success the server sends `session.created`; on rejection it sends an `error` event then closes the connection (code 1008).
+- **Audio format (both directions)**: PCM 16-bit / **24 kHz** / mono, base64-encoded.
+
+### Turn flow (V1 pipeline)
+
+```
+IDLE → LISTENING → CAPTURING → (600 ms silence) → TRANSCRIBING → GENERATING → SPEAKING → LISTENING
+```
+
+1. User speaks → `input_audio_buffer.speech_started` (Silero VAD).
+2. Silence (600 ms, `REALTIME_VAD_SILENCE_MS`) → `input_audio_buffer.speech_stopped`.
+3. Whisper (shared model) → `conversation.item.input_audio_transcription.completed` (OWUI adds the message to the chat).
+4. A short TTS ack is pronounced immediately (`REALTIME_TOOL_ACK`, default « je regarde »): `response.audio_transcript.delta` + `response.audio.delta` chunks.
+5. `response.function_call_arguments.done` with the tool `generate_chat_completion` (arguments = `{"prompt": "<transcript>"}`) — OWUI runs the chat model with its tools.
+6. OWUI returns the result via `conversation.item.create` → the text is split into sentences → XTTS (shared model) → `response.audio.delta` (PCM 24 kHz base64, ~100 ms chunks) → `response.audio.done` → `response.done`.
+
+### Events (subset)
+
+| Direction | Event | Description |
+|---|---|---|
+| client → server | `session.update` | Audio format, turn_detection, transcription, tools, instructions → answered with `session.updated` |
+| client → server | `input_audio_buffer.append` | Base64 PCM 24 kHz frame |
+| client → server | `input_audio_buffer.commit` / `clear` | Forced end of turn / cancellation |
+| client → server | `conversation.item.create` | `generate_chat_completion` result from OWUI → spoken |
+| server → client | `session.created` / `session.updated` | Session lifecycle |
+| server → client | `input_audio_buffer.speech_started` / `speech_stopped` / `committed` / `cleared` | VAD + buffer |
+| server → client | `conversation.item.input_audio_transcription.completed` | Whisper transcript |
+| server → client | `response.function_call_arguments.done` | Tool call `generate_chat_completion` |
+| server → client | `response.audio_transcript.delta` / `.done` | Spoken text (displayed by OWUI) |
+| server → client | `response.audio.delta` / `.done` | PCM 24 kHz base64 chunks |
+| server → client | `response.done` | End of turn |
+| server → client | `error` | OpenAI-shaped errors (auth, transcription, TTS...) |
+
+### Session safeguards
+
+- `REALTIME_SESSION_TIMEOUT_S` (default 300): inactivity timeout — the session is closed.
+- `REALTIME_MAX_TURNS` (default 0 = unlimited): maximum turns per session.
+- **ModelManager realtime lock**: while a session is active, the automatic swap timer and OOM eviction are suspended (see [Dynamic Model Swap](#dynamic-model-swap)); `GET /status` exposes `realtime_active`.
+- Per-turn telemetry is logged: `t_speech_end → t_transcript → t_tool_result → t_first_audio` (ms).
+
+### Open WebUI configuration
+
+In **Settings → Audio → Realtime**:
+
+| Field | Value |
+|---|---|
+| Provider | OpenAI / compatible |
+| API Base URL | `http://<host>:9200/v1` (no query string, no user/password) |
+| API Key | the server's `API_KEY` (sent as bearer) |
+| Voice Model | `stt-realtime` |
+| Voice | `fr_fr_denise` (or any voice deposited in `voices/`) |
+| Input Transcription Model | `whisper-1` (free name — we transcribe server-side) |
+
+Do not touch `format`, `transcription` and `turn_detection` in Input Parameters: OWUI sets them itself (server-side VAD is our responsibility).
+
+### Example (minimal client)
+
+```python
+import asyncio, base64, json, websockets
+
+async def main():
+    url = "ws://localhost:9200/v1/realtime?model=stt-realtime"
+    async with websockets.connect(url, additional_headers={"Authorization": "Bearer <API_KEY>"}) as ws:
+        print(json.loads(await ws.recv()))  # session.created
+        await ws.send(json.dumps({
+            "type": "session.update",
+            "session": {
+                "modalities": ["text", "audio"],
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}}},
+                "turn_detection": {"type": "server_vad"},
+            },
+        }))
+        print(json.loads(await ws.recv()))  # session.updated
+        # Then: input_audio_buffer.append (base64 PCM 24 kHz) ...
+
+asyncio.run(main())
+```
+
+> Tip: `python -m src.realtime.capture_server --port 9300` runs a standalone fake Realtime server that logs the exact traffic sent by Open WebUI (event names, `session.update` content, bearer header) — useful to validate your OWUI version.
+
+---
+
 ## Dynamic Model Swap
 
 ### How It Works
@@ -704,6 +798,7 @@ On GPUs with enough free VRAM (~4.8 GB for both models + ~1 GB safety margin), b
 - **Automatic fallback**: if free VRAM is insufficient at startup, the server logs a WARN and falls back to the classic single-model swap mode — no crash.
 - `GET /status` and `GET /health` report `keep_both: true` and `loaded_models: ["stt", "tts"]`.
 - **OOM eviction** (`OOM_EVICTION=true`, the default in keep-both mode): if a request raises a CUDA out-of-memory error, the manager unloads the other model, frees the VRAM and retries the request once, then reloads the evicted model if VRAM allows it. `GET /status` exposes `oom_eviction` and `evicted_models`. No effect in swap mode.
+- **Realtime lock**: while a `/v1/realtime` session is active (`realtime_active: true` in `GET /status`), the swap timeout timer is not started and OOM eviction is blocked — the voice pipeline needs Whisper and XTTS to stay stable in VRAM for the whole session.
 
 ### Swap Behavior Example
 

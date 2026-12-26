@@ -50,6 +50,56 @@ Models are downloaded **once** on first use, then served from this directory. Mo
 | `TTS_DEFAULT_SPEED` | `1.0` | Default playback speed (between 0.5 and 2.0). |
 | `COQUI_TOS_AGREED` | `1` | Accepts the CPML non-commercial license for XTTS-v2. Required in headless environments to avoid interactive license prompts. Set to `1` by default. |
 
+## Realtime Voice Configuration (`/v1/realtime`)
+
+Provider Realtime compatible OpenAI Realtime API pour Open WebUI (pipeline V1 : VAD Silero serveur → Whisper partagé → tool call `generate_chat_completion` délégué à OWUI → XTTS partagé). Voir `docs/API.md` (section `WS /v1/realtime`) et `plans/realtime-voice-plan.md`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `REALTIME_ENABLED` | `false` | Monte le endpoint WebSocket `/v1/realtime`. Désactivé par défaut : comportement existant inchangé (zéro régression). |
+| `REALTIME_VAD_SILENCE_MS` | `600` | Silence consécutif (ms) constaté par le VAD Silero pour clôturer un tour de parole. |
+| `REALTIME_VAD_THRESHOLD` | `0.5` | Sensibilité du VAD Silero (probabilité de parole, 0–1). |
+| `REALTIME_TTS_VOICE` | `fr_fr_denise` | Voix XTTS utilisée pour la parole (nom du WAV dans `voices/` ou `TTS_SPEAKER_DIR`). |
+| `REALTIME_TTS_LANGUAGE` | `fr` | Langue de synthèse passante à XTTS (ISO 639-1). |
+| `REALTIME_TOOL_ACK` | `je regarde` | Phrase TTS prononcée immédiatement (« je regarde ») avant l'attente de la réponse du chat OWUI. Chaîne vide = pas d'ack. |
+| `REALTIME_MAX_TURNS` | `0` | Nombre maximum de tours par session (garde-fou). `0` = illimité. |
+| `REALTIME_SESSION_TIMEOUT_S` | `300` | Timeout d'inactivité (secondes) : la session est fermée sans activité client. |
+| `REALTIME_MODE` | `pipeline` | Mode d'orchestration : `pipeline` (V1, délégation OWUI). Le mode `direct` (V2, Strata) n'est pas implémenté. |
+| `REALTIME_SAMPLE_RATE` | `24000` | Fréquence PCM imposée par OWUI (les deux sens). Ne pas changer. |
+| `REALTIME_STT_SAMPLE_RATE` | `16000` | Fréquence d'entrée native de Whisper (resample 24k → 16k interne). Ne pas changer. |
+| `REALTIME_MODEL_ID` | `stt-realtime` | Identifiant du Voice Model déclaré dans `/v1/models` et attendu par OWUI. |
+
+Dépendances associées (ajoutées à `Docker/requirements.txt`) : `websockets`, `silero-vad`, `soxr`, `numpy`.
+
+### Comportement pendant une session
+
+- Le `ModelManager` prend un **verrou realtime** (`acquire_realtime_session`) : le timer de swap automatique et l'éviction OOM sont suspendus, `GET /status` expose `realtime_active: true`.
+- Les modèles sont **partagés** (Whisper via le singleton existant, XTTS via l'engine existant) — aucun modèle additionnel n'est instancié. VRAM realtime ≈ Whisper turbo (~1,5 Go) + XTTS (~2,5 Go).
+- Télémétrie par tour journalisée : `t_speech_end → t_transcript → t_tool_result → t_first_audio` (ms).
+
+### Configuration Open WebUI attendue
+
+Dans **Paramètres → Audio → Temps réel** :
+
+| Champ OWUI | Valeur |
+|---|---|
+| Provider | OpenAI / compatible |
+| API Base URL | `http://<hôte>:9200/v1` (sans query string, sans user/password) |
+| API Key | la `API_KEY` du serveur (envoyée en bearer au handshake WS) |
+| Voice Model | `stt-realtime` |
+| Voice | `fr_fr_denise` |
+| Input Transcription Model | `whisper-1` (nom libre — la transcription est côté serveur) |
+
+Ne pas toucher `format`, `transcription` ni `turn_detection` dans les Input Parameters : OWUI les pose lui-même (le VAD serveur est la responsabilité du provider).
+
+### Capture de trafic (validation OWUI)
+
+```bash
+python -m src.realtime.capture_server --port 9300
+```
+
+Faux serveur WS autonome qui journalise le trafic réel d'OWUI (noms d'événements, contenu de `session.update`, en-têtes bearer) dans `realtime_capture.jsonl`.
+
 ## Operational Variables
 
 | Variable | Default | Description |
