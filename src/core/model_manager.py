@@ -185,6 +185,13 @@ class ModelManager:
         # Timer management
         self.timeout_task: Optional[asyncio.Task] = None
         self.last_access_time: float = time.time()
+
+        # Realtime Voice provider (/v1/realtime) : verrou de session. Tant
+        # qu'au moins une session realtime est active, le timer de swap
+        # automatique et l'éviction OOM sont suspendus (les deux modèles
+        # realtime — Whisper + XTTS — doivent rester stables en VRAM).
+        self.realtime_active = False
+        self._realtime_session_count = 0
         
         if keep_both:
             logger.info(
@@ -588,7 +595,13 @@ class ModelManager:
 
         Eviction only makes sense when more than one model is loaded (keep-both
         mode). It can be forced on/off per call and globally via OOM_EVICTION.
+
+        Pendant une session realtime active, l'éviction est BLOQUÉE : décharger
+        un modèle en plein tour vocale provoquerait des latences de plusieurs
+        secondes (rechargement) coupant la conversation.
         """
+        if self.realtime_active:
+            return False
         if not evict_on_oom:
             return False
         return self.oom_eviction and self.keep_both and len(self.loaded_models) > 1
@@ -1032,6 +1045,39 @@ class ModelManager:
         # Execute the request
         return await request_func(model)
 
+    def acquire_realtime_session(self):
+        """Marque une session Realtime active (verrou realtime).
+
+        Effets pendant la session :
+        - le timer de swap automatique est annulé et ne redémarrera pas
+          (``_start_timeout_timer`` devient un no-op) ;
+        - l'éviction OOM est bloquée (``_eviction_enabled`` retourne False) :
+          Whisper et XTTS doivent rester chargés pour la durée du tour.
+
+        Compteur : plusieurs sessions concurrentes sont supportées — le
+        verrou ne relâche qu'à la dernière (``release_realtime_session``).
+        """
+        self._realtime_session_count += 1
+        if not self.realtime_active:
+            self.realtime_active = True
+            # Annule un éventuel timer de swap en attente.
+            self._cancel_timer()
+            logger.info(
+                "[MANAGER] Session realtime active — timer swap et éviction "
+                "OOM suspendus (%d session(s))",
+                self._realtime_session_count,
+            )
+
+    def release_realtime_session(self):
+        """Relâche le verrou realtime (appelé à la fermeture de chaque session)."""
+        self._realtime_session_count = max(0, self._realtime_session_count - 1)
+        if self._realtime_session_count == 0 and self.realtime_active:
+            self.realtime_active = False
+            logger.info(
+                "[MANAGER] Plus de session realtime — timer swap et éviction "
+                "OOM réactivés"
+            )
+
     def _cancel_timer(self):
         """Annule le timer de timeout en cours (utilisé notamment en fin de test)."""
         if self.timeout_task is not None and not self.timeout_task.done():
@@ -1041,7 +1087,10 @@ class ModelManager:
         """Start the timeout timer for automatic swap.
 
         No-op in keep-both mode: both models stay loaded, no timeout swap.
+        No-op pendant une session realtime active (verrou realtime).
         """
+        if self.realtime_active:
+            return
         if self.keep_both:
             return
         # Cancel existing timer if any
@@ -1110,4 +1159,6 @@ class ModelManager:
             # Éviction OOM : activée ou non, et modèles en attente de rechargement
             "oom_eviction": self.oom_eviction,
             "evicted_models": sorted(m.value for m in self.evicted_models),
+            # Verrou Realtime : une session /v1/realtime est-elle active ?
+            "realtime_active": self.realtime_active,
         }

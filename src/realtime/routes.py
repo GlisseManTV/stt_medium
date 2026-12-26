@@ -23,10 +23,13 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from src.stt.config import config as stt_config
 
+import asyncio
+
 from . import protocol
 from . import tools_relay
 from .audio_bridge import speak_text_over_ws, transcribe_pcm16_24k
 from .config import realtime_config
+from .session import RealtimeSession
 from .vad import SileroRealtimeVAD, VAD_SPEECH_STARTED, VAD_SPEECH_STOPPED
 
 logger = logging.getLogger(__name__)
@@ -137,6 +140,17 @@ async def realtime_endpoint(websocket: WebSocket, model: str = None):
     }
     websocket.state.realtime = session_state
 
+    # Machine à états + verrou ModelManager (suspend swap timer / éviction OOM
+    # pendant la session) + watchdog d'inactivité REALTIME_SESSION_TIMEOUT_S.
+    model_manager = getattr(websocket.app.state, "model_manager", None)
+    rt_session = RealtimeSession(
+        session_id=session_id,
+        model_manager=model_manager,
+        on_timeout=lambda: asyncio.ensure_future(_close_on_timeout(websocket)),
+    )
+    session_state["rt_session"] = rt_session
+    await rt_session.start()
+
     # Handshake : le client attend session.created avant tout.
     await _send_event(websocket, protocol.session_created_event(session_id, model_id))
 
@@ -162,6 +176,9 @@ async def realtime_endpoint(websocket: WebSocket, model: str = None):
             await websocket.close(code=_WS_CLOSE_SERVER_ERROR)
         except Exception:
             pass
+    finally:
+        # Relâchement du verrou ModelManager + annulation du watchdog.
+        await rt_session.close()
 
 
 async def _handle_client_event(websocket: WebSocket, session_state: dict,
@@ -211,6 +228,20 @@ async def _handle_client_event(websocket: WebSocket, session_state: dict,
         logger.debug("[REALTIME] Événement inconnu ignoré: %s", event_type)
 
 
+def _rt(session_state: dict):
+    """Retourne la machine à états Realtime de la session (ou None)."""
+    return session_state.get("rt_session")
+
+
+async def _close_on_timeout(websocket: WebSocket) -> None:
+    """Ferme la connexion après expiration du watchdog d'inactivité."""
+    logger.info("[REALTIME] Fermeture pour inactivité")
+    try:
+        await websocket.close(code=1000)
+    except Exception:
+        pass
+
+
 def _get_vad(session_state: dict):
     """Retourne (ou crée) le VAD Silero de la session — chargement paresseux.
 
@@ -258,6 +289,26 @@ async def _handle_audio_append(websocket: WebSocket, session_state: dict,
 
     for vad_event in vad_events:
         if vad_event.kind == VAD_SPEECH_STARTED:
+            # Garde-fou REALTIME_MAX_TURNS : refus d'un nouveau tour.
+            rt = _rt(session_state)
+            if rt is not None and not rt.turn_allowed():
+                logger.warning("[REALTIME] MAX_TURNS atteint (%d) — nouveau tour refusé",
+                               rt.turn_count)
+                await _send_event(
+                    websocket,
+                    protocol.error_event(
+                        "Maximum number of turns reached for this session",
+                        error_type="rate_limit_exceeded",
+                    ),
+                )
+                try:
+                    await websocket.close(code=_WS_CLOSE_AUTH)
+                except Exception:
+                    pass
+                return
+
+            if rt is not None:
+                rt.on_speech_started()
             session_state["current_item_id"] = protocol.new_id("item")
             logger.info("[REALTIME] speech_started (item=%s)", session_state["current_item_id"])
             await _send_event(
@@ -265,6 +316,9 @@ async def _handle_audio_append(websocket: WebSocket, session_state: dict,
                 protocol.speech_started_event(session_state["current_item_id"]),
             )
         elif vad_event.kind == VAD_SPEECH_STOPPED:
+            rt = _rt(session_state)
+            if rt is not None:
+                rt.on_speech_stopped()
             item_id = session_state["current_item_id"] or protocol.new_id("item")
             session_state["current_item_id"] = item_id
             session_state["pending_audio"] = vad_event.audio_pcm24
@@ -301,6 +355,9 @@ async def _handle_audio_commit(websocket: WebSocket, session_state: dict) -> Non
 
 async def _handle_audio_clear(websocket: WebSocket, session_state: dict) -> None:
     """``input_audio_buffer.clear`` — annulation : on vide buffers et VAD."""
+    rt = _rt(session_state)
+    if rt is not None:
+        rt.on_turn_canceled()
     vad = _get_vad(session_state)
     if vad is not None:
         vad.reset()
@@ -356,9 +413,17 @@ async def _transcribe_pending_audio(websocket: WebSocket, session_state: dict) -
         websocket,
         protocol.transcription_completed_event(item_id, transcript),
     )
+
+    # Machine à états : TRANSCRIBING → GENERATING (télémétrie t_transcript).
+    rt = _rt(session_state)
+    if rt is not None:
+        rt.on_transcript(transcript)
+
     # Relais V1 : ack TTS « je regarde » puis tool call generate_chat_completion
     # vers OWUI (qui exécute le chat avec système, outils, RAG, historique).
     await tools_relay.relay_transcript_to_owui(websocket, session_state, transcript)
+    if rt is not None:
+        rt.on_tool_call_emitted()
 
 
 async def _handle_conversation_item_create(websocket: WebSocket, session_state: dict,
@@ -384,12 +449,27 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
     item_id = protocol.new_id("item")
     response_id = protocol.new_id("resp")
 
+    # Machine à états : GENERATING → SPEAKING (télémétrie t_tool_result).
+    rt = _rt(session_state)
+    if rt is not None:
+        rt.on_tool_result()
+
+    # Envoi enveloppé : le premier chunk audio horodate t_first_audio.
+    first_audio_marked = {"done": False}
+
+    async def send_text_tracked(payload: str) -> None:
+        if not first_audio_marked["done"] and '"response.audio.delta"' in payload:
+            first_audio_marked["done"] = True
+            if rt is not None:
+                rt.on_first_audio()
+        await websocket.send_text(payload)
+
     try:
         # File XTTS partagée : split en phrases → synthèse unitaire →
         # response.audio.delta PCM 24 kHz base64 (chunks 100 ms) +
         # response.audio_transcript.delta par phrase.
         spoken = await speak_text_over_ws(
-            websocket.send_text,
+            send_text_tracked,
             text,
             model_manager,
             item_id=item_id,
@@ -403,7 +483,13 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
             websocket,
             protocol.error_event(f"TTS failed: {e}", error_type="server_error"),
         )
+        if rt is not None:
+            # Échec de synthèse : retour à l'écoute (la session continue).
+            rt.on_turn_complete()
         return
 
     if spoken:
         await _send_event(websocket, protocol.response_done_event(response_id))
+    # File TTS vidée : SPEAKING → LISTENING + journalisation télémétrie du tour.
+    if rt is not None:
+        rt.on_turn_complete()

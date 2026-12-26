@@ -129,6 +129,140 @@ class TestRealtimeWsAuth:
             stt_config.api_key = original
 
 
+class TestRealtimeWsEndToEnd:
+    """Test bout-en-bout mocké : verrou ModelManager + tour complet + fermeture."""
+
+    def test_full_turn_with_manager_lock(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import numpy as np
+        from fastapi.testclient import TestClient
+
+        import src.realtime.routes as routes_module
+        from src.realtime import vad as vad_module
+
+        # --- Faux VAD : speech_started puis speech_stopped avec de l'audio.
+        class ScriptedVAD:
+            def __init__(self, **kwargs):
+                self.script = [
+                    vad_module.VadTurnEvent(vad_module.VAD_SPEECH_STARTED),
+                    vad_module.VadTurnEvent(
+                        vad_module.VAD_SPEECH_STOPPED,
+                        np.zeros(4800, dtype="<i2").tobytes(),
+                    ),
+                ]
+
+            def push(self, pcm):
+                pass
+
+            def process(self):
+                return [self.script.pop(0)] if self.script else []
+
+            def force_stop(self):
+                return None
+
+            def reset(self):
+                pass
+
+        monkeypatch.setattr(routes_module, "SileroRealtimeVAD", lambda **kwargs: ScriptedVAD())
+
+        # --- Transcription et synthèse mockées.
+        async def fake_transcribe(pcm24, model_manager, language=None):
+            return "quel est la capitale de la France ?"
+
+        async def fake_synthesize(text, model_manager, voice=None, language="fr", speed=1.0):
+            return b"\x00" * 4800  # 1 chunk de 100 ms
+
+        monkeypatch.setattr("src.realtime.routes.transcribe_pcm16_24k", fake_transcribe)
+        monkeypatch.setattr("src.realtime.audio_bridge.synthesize_text_pcm16", fake_synthesize)
+        monkeypatch.setattr("src.realtime.tools_relay.synthesize_text_pcm16", fake_synthesize)
+
+        # --- Faux ModelManager comptant le verrou realtime.
+        class FakeManager:
+            def __init__(self):
+                self.acquire_count = 0
+                self.release_count = 0
+                self.realtime_active = False
+
+            def acquire_realtime_session(self):
+                self.acquire_count += 1
+                self.realtime_active = True
+
+            def release_realtime_session(self):
+                self.release_count = max(0, self.release_count - 1) if self.release_count else 0
+                if self.acquire_count > 0:
+                    self.acquire_count -= 1
+                if self.acquire_count == 0:
+                    self.realtime_active = False
+
+        manager = FakeManager()
+
+        from src.realtime.routes import realtime_router
+
+        fastapi_app = FastAPI()
+        fastapi_app.include_router(realtime_router)
+        fastapi_app.state.model_manager = manager
+
+        original_key = stt_config.api_key
+        stt_config.api_key = "e2e-key"
+        try:
+            with TestClient(fastapi_app) as client:
+                with client.websocket_connect(
+                    "/v1/realtime?model=stt-realtime",
+                    headers={"Authorization": "Bearer e2e-key"},
+                ) as ws:
+                    # Verrou pris à l'ouverture de session.
+                    assert manager.realtime_active is True
+
+                    json.loads(ws.receive_text())  # session.created
+
+                    # Déclenche speech_started + speech_stopped (2 appends).
+                    ws.send_text(json.dumps({
+                        "type": "input_audio_buffer.append", "audio": "AAA=",
+                    }))
+                    started = json.loads(ws.receive_text())
+                    assert started["type"] == "input_audio_buffer.speech_started"
+
+                    ws.send_text(json.dumps({
+                        "type": "input_audio_buffer.append", "audio": "AAA=",
+                    }))
+                    stopped = json.loads(ws.receive_text())
+                    assert stopped["type"] == "input_audio_buffer.speech_stopped"
+
+                    # Transcript whisper (modèle partagé mocké).
+                    completed = json.loads(ws.receive_text())
+                    assert completed["type"] == "conversation.item.input_audio_transcription.completed"
+
+                    # Ack « je regarde » puis tool call vers OWUI.
+                    ack = json.loads(ws.receive_text())
+                    assert ack["type"] == "response.audio_transcript.delta"
+                    assert ack["delta"] == "je regarde"
+                    while True:
+                        event = json.loads(ws.receive_text())
+                        if event["type"] == "response.function_call_arguments.done":
+                            break
+                    assert event["name"] == "generate_chat_completion"
+
+                    # Résultat OWUI → synthèse phrase par phrase → audio.
+                    ws.send_text(json.dumps({
+                        "type": "conversation.item.create",
+                        "item": {"content": [{"text": "Paris."}]},
+                    }))
+                    saw_audio = False
+                    for _ in range(10):
+                        event = json.loads(ws.receive_text())
+                        if event["type"] == "response.audio.delta":
+                            saw_audio = True
+                        elif event["type"] == "response.done":
+                            break
+                    assert saw_audio
+        finally:
+            stt_config.api_key = original_key
+
+        # Verrou relâché à la fermeture de la connexion.
+        assert manager.realtime_active is False
+
+
 class TestRealtimeSessionLifecycle:
     """Cycle de vie : session.update → session.updated, trames invalides."""
 
