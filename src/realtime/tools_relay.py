@@ -52,6 +52,19 @@ async def send_audio_pcm(
     ).to_json())
 
 
+async def _safe_send(websocket: Any, payload: str) -> None:
+    """Envoi best-effort d'un événement sérialisé (DEBUG si connexion morte).
+
+    Le client (OWUI) peut fermer sa WebSocket à tout moment : un ``send_text``
+    direct lèverait une RuntimeError/ConnectionError qui remonterait jusqu'à
+    la boucle principale et serait journalisée comme une erreur de session.
+    """
+    try:
+        await websocket.send_text(payload)
+    except Exception as e:
+        logger.debug("[REALTIME] Envoi impossible (connexion fermée): %s", e)
+
+
 async def speak_ack(websocket: Any, session_state: dict) -> bool:
     """Prononce l'ack TTS (« je regarde ») avant l'attente du chat.
 
@@ -85,10 +98,12 @@ async def speak_ack(websocket: Any, session_state: dict) -> bool:
         return False
 
     # Texte prononcé (OWUI l'affiche) puis audio en chunks.
-    await websocket.send_text(protocol.audio_transcript_delta_event(
+    await _safe_send(websocket, protocol.audio_transcript_delta_event(
         ack_text, item_id=item_id, response_id=response_id,
     ).to_json())
-    await send_audio_pcm(websocket.send_text, pcm, item_id, response_id)
+    await send_audio_pcm(
+        lambda payload: _safe_send(websocket, payload), pcm, item_id, response_id
+    )
     logger.info("[REALTIME] Ack prononcé: '%s'", ack_text)
     return True
 
@@ -104,7 +119,7 @@ async def emit_tool_call(websocket: Any, session_state: dict, transcript: str) -
     response_id = protocol.new_id("resp")
     arguments = json.dumps({"prompt": transcript}, ensure_ascii=False)
 
-    await websocket.send_text(protocol.function_call_args_done_event(
+    await _safe_send(websocket, protocol.function_call_args_done_event(
         call_id=call_id,
         name=TOOL_NAME,
         arguments=arguments,
@@ -120,6 +135,10 @@ async def relay_transcript_to_owui(websocket: Any, session_state: dict,
     """Tour complet V1 : ack TTS « je regarde » puis tool call vers OWUI."""
     await speak_ack(websocket, session_state)
     await emit_tool_call(websocket, session_state, transcript)
+    # Marque le résultat OWUI comme ATTENDU : seul un ``conversation.item.
+    # create`` reçu avec ce drapeau est prononcé — les snapshots de contexte
+    # (envoyés avant tout tour, ou sans tool call en attente) sont ignorés.
+    session_state["pending_tool_result"] = True
 
 
 def extract_tool_result_text(event: protocol.RealtimeEvent) -> Optional[str]:

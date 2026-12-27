@@ -594,3 +594,129 @@ class TestDirectModeTurn:
         first_call = fake_llm.instances[0].calls[0]
         assert first_call[0]["role"] == "system"
         assert direct_config.llm_system_prompt[:20] in first_call[0]["content"]
+
+
+# ---------------------------------------------------------------------------
+# Snapshots de contexte OWUI (conversation.item.create) — ne doivent JAMAIS
+# être synthétisés en TTS (bug prod : 7 phrases anglaises à chaque connexion).
+# ---------------------------------------------------------------------------
+
+_SNAPSHOT_TEXT = ("Current chat snapshot (replaces the previous snapshots). "
+                  "The user speaks French.")
+
+
+def _snapshot_event() -> protocol.RealtimeEvent:
+    """``conversation.item.create`` factice : snapshot de contexte OWUI."""
+    return protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {
+        "item": {"content": [{"type": "text", "text": _SNAPSHOT_TEXT}]},
+    })
+
+
+@pytest.fixture
+def route_config(monkeypatch):
+    """Singletons de config (routes / direct_mode) sur une config de test."""
+    from src.realtime import config as config_module
+    from src.realtime import direct_mode, routes
+
+    cfg = _make_config(mode="direct")
+    monkeypatch.setattr(config_module, "realtime_config", cfg)
+    monkeypatch.setattr(routes, "realtime_config", cfg)
+    monkeypatch.setattr(direct_mode, "realtime_config", cfg)
+    return cfg
+
+
+class TestContextSnapshotNotSynthesized:
+
+    @pytest.mark.asyncio
+    async def test_direct_snapshot_stocké_historique_sans_tts(self, route_config,
+                                                               monkeypatch):
+        """Mode direct : snapshot → BoundedHistory, AUCUNE synthèse TTS."""
+        from src.realtime import routes
+
+        async def fail_tts(*args, **kwargs):
+            raise AssertionError("La file TTS ne doit pas être appelée pour un snapshot")
+
+        monkeypatch.setattr(routes, "speak_text_over_ws", fail_tts)
+
+        ws = FakeWebSocket()
+        session_state = {}
+        await routes._handle_conversation_item_create(ws, session_state,
+                                                      _snapshot_event())
+
+        # Rien envoyé au client (pas de response.audio.delta, pas d'erreur).
+        assert ws.sent == []
+        # Le snapshot est stocké en silence dans l'historique LLM (son but).
+        history = session_state.get("llm_history")
+        assert history is not None
+        contents = [m.get("content", "") for m in history.build()]
+        assert any("Current chat snapshot" in c for c in contents)
+
+    @pytest.mark.asyncio
+    async def test_pipeline_snapshot_sans_tool_call_ignoré(self, route_config,
+                                                           monkeypatch):
+        """Mode V1 : snapshot reçu avant tout tour utilisateur → ignoré."""
+        from src.realtime import routes
+
+        route_config.mode = "pipeline"
+
+        async def fail_tts(*args, **kwargs):
+            raise AssertionError("Un snapshot sans tool call en attente "
+                                 "ne doit pas être synthétisé")
+
+        monkeypatch.setattr(routes, "speak_text_over_ws", fail_tts)
+
+        ws = FakeWebSocket()
+        session_state = {}
+        await routes._handle_conversation_item_create(ws, session_state,
+                                                      _snapshot_event())
+
+        assert ws.sent == []
+        # V1 : le snapshot est droppé (pas d'historique LLM en mode pipeline).
+        assert "llm_history" not in session_state
+
+    @pytest.mark.asyncio
+    async def test_pipeline_avec_tool_call_en_attente_prononcé(self, route_config,
+                                                                monkeypatch):
+        """Mode V1 : résultat OWUI attendu (drapeau posé) → TTS déclenché une fois."""
+        from src.realtime import routes
+
+        route_config.mode = "pipeline"
+
+        spoken = []
+
+        async def fake_speak(send_text, text, model_manager, item_id,
+                             response_id, voice=None, language="fr"):
+            spoken.append(text)
+            return 1
+
+        monkeypatch.setattr(routes, "speak_text_over_ws", fake_speak)
+
+        ws = FakeWebSocket()
+        session_state = {"pending_tool_result": True}
+        await routes._handle_conversation_item_create(ws, session_state,
+                                                      _snapshot_event())
+
+        assert spoken == [_SNAPSHOT_TEXT]
+        # Le drapeau est consommé : un item identique suivant est ignoré.
+        assert session_state["pending_tool_result"] is False
+        await routes._handle_conversation_item_create(ws, session_state,
+                                                      _snapshot_event())
+        assert len(spoken) == 1
+
+    @pytest.mark.asyncio
+    async def test_relay_v1_marque_pending_tool_result(self, monkeypatch):
+        """Le relais V1 pose ``pending_tool_result`` après le tool call."""
+        from src.realtime import tools_relay
+
+        async def no_ack(websocket, session_state):
+            return False
+
+        monkeypatch.setattr(tools_relay, "speak_ack", no_ack)
+
+        ws = FakeWebSocket()
+        session_state = {}
+        await tools_relay.relay_transcript_to_owui(ws, session_state,
+                                                   "Quel temps fait-il ?")
+        assert session_state["pending_tool_result"] is True
+        # Le tool call a bien été émis au client.
+        assert "response.function_call_arguments.done" in ws.types()

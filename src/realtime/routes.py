@@ -370,6 +370,8 @@ async def _handle_audio_clear(websocket: WebSocket, session_state: dict) -> None
         vad.reset()
     session_state["pending_audio"] = b""
     session_state["current_item_id"] = None
+    # Annulation : le résultat OWUI en attente (V1) n'est plus prononçable.
+    session_state["pending_tool_result"] = False
     logger.info("[REALTIME] Buffer audio annulé par le client")
     await _send_event(websocket, protocol.input_audio_cleared_event())
 
@@ -443,17 +445,49 @@ async def _transcribe_pending_audio(websocket: WebSocket, session_state: dict) -
 
 async def _handle_conversation_item_create(websocket: WebSocket, session_state: dict,
                                            event: protocol.RealtimeEvent) -> None:
-    """``conversation.item.create`` — résultat du chat OWUI à prononcer.
+    """``conversation.item.create`` — résultat du chat OWUI ou snapshot de contexte.
 
-    OWUI renvoie le résultat de ``generate_chat_completion`` (modèle de chat +
-    outils + RAG) dans un bloc ``conversation.item.create``. Le texte est
-    synthétisé via le XTTS partagé puis streamé en PCM 24 kHz. (Le découpage
-    en phrases sera branché à l'étape 6.)
+    Deux formes selon le mode et le contexte :
+
+    - **Mode direct (V2)** : OWUI est hors de la boucle LLM — aucun tool call
+      n'attend de résultat. Les ``conversation.item.create`` reçus sont des
+      snapshots de contexte (historique de chat, envoyés juste après
+      ``session.update``) : ils sont stockés en silence dans le
+      :class:`~src.realtime.context.BoundedHistory` (leur seul but) et
+      JAMAIS synthétisés en TTS.
+    - **Mode pipeline (V1)** : seul un résultat attendu (drapeau
+      ``pending_tool_result`` posé par ``tools_relay.relay_transcript_to_owui``)
+      est prononcé. Un snapshot reçu avant tout tour utilisateur (ou sans tool
+      call en attente) est ignoré — sinon le contexte anglais d'OWUI serait
+      synthétisé phrase par phrase à chaque connexion.
     """
     text = tools_relay.extract_tool_result_text(event)
     if not text:
         logger.debug("[REALTIME] conversation.item.create sans texte exploitable — ignoré")
         return
+
+    if realtime_config.mode == "direct":
+        # Snapshot de contexte : stocké dans l'historique LLM, jamais prononcé.
+        from . import direct_mode
+
+        history = direct_mode.get_history(session_state)
+        history.add_user(text)
+        logger.info(
+            "[REALTIME] Snapshot de contexte reçu (%d caractères) — stocké "
+            "dans l'historique LLM, synthèse TTS ignorée", len(text),
+        )
+        return
+
+    # Mode pipeline (V1) : on ne synthétise que si un tool call
+    # generate_chat_completion attend son résultat d'OWUI.
+    if not session_state.get("pending_tool_result"):
+        logger.info(
+            "[REALTIME] conversation.item.create sans tool call en attente "
+            "(%d caractères) — snapshot/contexte ignoré, pas de synthèse TTS",
+            len(text),
+        )
+        return
+    session_state["pending_tool_result"] = False
 
     model_manager = getattr(websocket.app.state, "model_manager", None)
     if model_manager is None:
