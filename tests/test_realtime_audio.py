@@ -399,10 +399,11 @@ class TestTranscriptionWsIntegration:
         """Un speech_stopped émet transcription.completed avec le transcript mocké."""
         # Mock de la transcription au niveau du module routes.
         async def fake_transcribe(pcm24, model_manager, language=None):
-            return "bonjour ça va"
+            # (transcript, probabilité de langue) — confiance élevée : acceptée.
+            return "bonjour ça va", 0.99
 
         monkeypatch.setattr(
-            "src.realtime.routes.transcribe_pcm16_24k", fake_transcribe
+            "src.realtime.routes.transcribe_pcm16_24k_with_confidence", fake_transcribe
         )
 
         # ModelManager factice sur l'app (non appelé grâce au mock ci-dessus,
@@ -433,7 +434,7 @@ class TestTranscriptionWsIntegration:
             raise RuntimeError("whisper KO")
 
         monkeypatch.setattr(
-            "src.realtime.routes.transcribe_pcm16_24k", failing_transcribe
+            "src.realtime.routes.transcribe_pcm16_24k_with_confidence", failing_transcribe
         )
         ws_app.state.model_manager = MagicMock()
 

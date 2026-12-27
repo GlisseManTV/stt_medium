@@ -329,10 +329,18 @@ def _write_wav16k(pcm16: bytes, path: str) -> None:
         wav_file.writeframes(pcm16)
 
 
-def _transcribe_sync(whisper: Any, wav_path: str, language: Optional[str]) -> str:
-    """Appel bloquant de ``whisper.transcribe`` (exécuté hors event loop)."""
-    segments, _info = whisper.transcribe(wav_path, language=language)
-    return " ".join(segment.text for segment in segments).strip()
+def _transcribe_sync(whisper: Any, wav_path: str, language: Optional[str]):
+    """Appel bloquant de ``whisper.transcribe`` (exécuté hors event loop).
+
+    Returns:
+        ``(texte, probabilité_de_langue)`` — la probabilité est ``None`` si le
+        modèle ne la fournit pas (utilisée pour rejeter les hallucinations
+        d'écho : probabilité faible vs vraie parole > 0,95).
+    """
+    segments, info = whisper.transcribe(wav_path, language=language)
+    text = " ".join(segment.text for segment in segments).strip()
+    probability = getattr(info, "language_probability", None)
+    return text, (float(probability) if probability is not None else None)
 
 
 async def transcribe_pcm16_24k(
@@ -340,10 +348,26 @@ async def transcribe_pcm16_24k(
     model_manager: Any,
     language: Optional[str] = None,
 ) -> str:
+    """Transcrit une utérance PCM 24 kHz — texte seul.
+
+    Variante simple de :func:`transcribe_pcm16_24k_with_confidence` (qui
+    retourne aussi la probabilité de langue pour le filtrage anti-écho).
+    """
+    text, _probability = await transcribe_pcm16_24k_with_confidence(
+        pcm24, model_manager, language
+    )
+    return text
+
+
+async def transcribe_pcm16_24k_with_confidence(
+    pcm24: bytes,
+    model_manager: Any,
+    language: Optional[str] = None,
+):
     """Transcrit une utérance PCM 24 kHz via le Whisper PARTAGÉ.
 
     Pipeline : resample 24k→16k (soxr ou fallback numpy) → WAV temp →
-    ``model_manager.process_request(ModelType.STT, ...)`` → texte.
+    ``model_manager.process_request(ModelType.STT, ...)`` → texte + confiance.
 
     Args:
         pcm24: utérance PCM 16 bits / 24 kHz / mono (format OWUI).
@@ -351,7 +375,9 @@ async def transcribe_pcm16_24k(
         language: code langue ISO pour Whisper ; ``None`` = détection auto.
 
     Returns:
-        Le transcript (chaîne, possiblement vide si audio silencieux).
+        ``(transcript, probabilité_de_langue)`` — transcript chaîne (possiblement
+        vide si audio silencieux), probabilité ``float`` ou ``None`` si le
+        modèle ne la fournit pas.
 
     Raises:
         RuntimeError: si aucun ModelManager n'est fourni.
@@ -360,7 +386,7 @@ async def transcribe_pcm16_24k(
     if model_manager is None:
         raise RuntimeError("ModelManager indisponible pour la transcription")
     if not pcm24:
-        return ""
+        return "", None
 
     from src.core.model_manager import ModelType
 
@@ -376,17 +402,19 @@ async def transcribe_pcm16_24k(
 
         # 3) Transcription via le modèle partagé (swap/gestion de file délégués
         #    au ModelManager — le Whisper du singleton get_model() est utilisé).
-        async def _request(engine: Any) -> str:
+        async def _request(engine: Any):
             whisper = _resolve_whisper(engine)
             loop = asyncio.get_event_loop()
             return await loop.run_in_executor(None, _transcribe_sync, whisper, tmp_path, language)
 
-        transcript = await model_manager.process_request(ModelType.STT, _request)
+        transcript, probability = await model_manager.process_request(ModelType.STT, _request)
         logger.info(
-            "[REALTIME] Transcription: %d octets PCM 24k → %.0f caractères",
+            "[REALTIME] Transcription: %d octets PCM 24k → %.0f caractères "
+            "(probabilité langue=%s)",
             len(pcm24), len(transcript or ""),
+            f"{probability:.2f}" if probability is not None else "n/d",
         )
-        return transcript or ""
+        return transcript or "", probability
     finally:
         if tmp_path:
             try:

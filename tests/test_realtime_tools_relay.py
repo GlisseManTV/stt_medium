@@ -371,9 +371,9 @@ def speech_stopped_vad(monkeypatch):
 class TestToolsRelayWsIntegration:
     def test_full_turn_mocked(self, ws_app, speech_stopped_vad, ws_api_key, monkeypatch):
         """Fin de tour → transcription → ack → tool call → résultat OWUI → audio."""
-        # Transcription mockée.
+        # Transcription mockée (transcript, probabilité de langue élevée).
         async def fake_transcribe(pcm24, model_manager, language=None):
-            return "quel est la capitale de France ?"
+            return "quel est la capitale de France ?", 0.99
 
         # Synthèse TTS mockée (ack + résultat).
         synthesized = []
@@ -382,7 +382,9 @@ class TestToolsRelayWsIntegration:
             synthesized.append(text)
             return b"\x00" * AUDIO_CHUNK_BYTES_24K  # 1 chunk
 
-        monkeypatch.setattr("src.realtime.routes.transcribe_pcm16_24k", fake_transcribe)
+        monkeypatch.setattr(
+            "src.realtime.routes.transcribe_pcm16_24k_with_confidence", fake_transcribe
+        )
         # La file TTS (audio_bridge) et l'ack (tools_relay) sont mockés ensemble.
         monkeypatch.setattr("src.realtime.audio_bridge.synthesize_text_pcm16", fake_synthesize)
         monkeypatch.setattr("src.realtime.tools_relay.synthesize_text_pcm16", fake_synthesize)

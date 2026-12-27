@@ -168,12 +168,15 @@ class TestRealtimeWsEndToEnd:
 
         # --- Transcription et synthèse mockées.
         async def fake_transcribe(pcm24, model_manager, language=None):
-            return "quel est la capitale de la France ?"
+            # (transcript, probabilité de langue) — confiance élevée : acceptée.
+            return "quel est la capitale de la France ?", 0.99
 
         async def fake_synthesize(text, model_manager, voice=None, language="fr", speed=1.0):
             return b"\x00" * 4800  # 1 chunk de 100 ms
 
-        monkeypatch.setattr("src.realtime.routes.transcribe_pcm16_24k", fake_transcribe)
+        monkeypatch.setattr(
+            "src.realtime.routes.transcribe_pcm16_24k_with_confidence", fake_transcribe
+        )
         monkeypatch.setattr("src.realtime.audio_bridge.synthesize_text_pcm16", fake_synthesize)
         monkeypatch.setattr("src.realtime.tools_relay.synthesize_text_pcm16", fake_synthesize)
 

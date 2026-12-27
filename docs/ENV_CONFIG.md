@@ -59,6 +59,9 @@ Provider Realtime compatible OpenAI Realtime API pour Open WebUI (pipeline V1 : 
 | `REALTIME_ENABLED` | `false` | Monte le endpoint WebSocket `/v1/realtime`. Désactivé par défaut : comportement existant inchangé (zéro régression). |
 | `REALTIME_VAD_SILENCE_MS` | `600` | Silence consécutif (ms) constaté par le VAD Silero pour clôturer un tour de parole. |
 | `REALTIME_VAD_THRESHOLD` | `0.5` | Sensibilité du VAD Silero (probabilité de parole, 0–1). |
+| `REALTIME_HALF_DUPLEX` | `true` | Half-duplex strict anti-auto-écho : les trames micro OWUI sont ignorées pendant que l'assistant génère ou parle (GENERATING/SPEAKING) + fenêtre de vidage du backlog post-TTS. `false` = comportement historique (barge-in, non géré en V2). |
+| `REALTIME_ECHO_GUARD_MS` | `1000` | Fenêtre (ms) de « vidage d'écho » : les trames bufferisées pendant la synthèse sont jetées à leur lecture ; repoussée à chaque trame jetée. `0` = pas de garde post-tour. |
+| `REALTIME_MIN_LANGUAGE_PROB` | `0.5` | Probabilité de langue minimale pour accepter un transcript Whisper (filet anti-hallucination : écho = 0,17–0,38, vraie parole > 0,95). `0` = contrôle désactivé. |
 | `REALTIME_TTS_VOICE` | `fr_fr_denise` | Voix XTTS utilisée pour la parole (nom du WAV dans `voices/` ou `TTS_SPEAKER_DIR`). |
 | `REALTIME_TTS_LANGUAGE` | `fr` | Langue de synthèse passante à XTTS (ISO 639-1). |
 | `REALTIME_TOOL_ACK` | `je regarde` | Phrase TTS prononcée immédiatement (« je regarde ») avant l'attente de la réponse du chat OWUI. Chaîne vide = pas d'ack. |

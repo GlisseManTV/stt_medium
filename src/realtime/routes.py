@@ -25,6 +25,7 @@ import base64
 import hmac
 import json
 import logging
+import time
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
@@ -35,9 +36,9 @@ import asyncio
 
 from . import protocol
 from . import tools_relay
-from .audio_bridge import speak_text_over_ws, transcribe_pcm16_24k
+from .audio_bridge import speak_text_over_ws, transcribe_pcm16_24k_with_confidence
 from .config import realtime_config
-from .session import RealtimeSession
+from .session import RealtimeSession, RealtimeState
 from .vad import SileroRealtimeVAD, VAD_SPEECH_STARTED, VAD_SPEECH_STOPPED
 
 logger = logging.getLogger(__name__)
@@ -298,6 +299,49 @@ def _get_vad(session_state: dict):
     return session_state["vad"]
 
 
+def _drop_echo_frame(session_state: dict, reason: str) -> None:
+    """Ignore une trame micro OWUI (écho) et repousse la fenêtre de muette.
+
+    Half-duplex anti-auto-écho : la fenêtre ``echo_mute_until`` est repoussée
+    à CHAQUE trame jetée, donc le backlog de trames bufferisées pendant que le
+    serveur synthèse (TTS/LLM) est jeté en entier au retour à LISTENING. Le VAD
+    et l'utérance en attente sont purgés pour qu'un écho partiel ne déclenche
+    jamais de tour.
+    """
+    session_state["echo_mute_until"] = (
+        time.monotonic() + realtime_config.echo_guard_ms / 1000.0
+    )
+    vad = session_state.get("vad")
+    if vad is not None:
+        vad.reset()
+    session_state["pending_audio"] = b""
+    logger.debug("[REALTIME] Trame micro ignorée (%s) — half-duplex anti-écho", reason)
+
+
+def _is_echo_frame_muted(session_state: dict, rt) -> bool:
+    """True si la trame micro courante doit être jetée (half-duplex strict).
+
+    Deux cas (``REALTIME_HALF_DUPLEX=true``, défaut) :
+
+    1. L'assistant génère ou parle (GENERATING/SPEAKING) : le micro capte sa
+       propre voix via TTS → la trame est un écho, on la jette ;
+    2. Fenêtre de vidage post-tour (``echo_mute_until``) : le serveur était
+       bloqué pendant la synthèse, les trames d'écho se sont accumulées dans
+       le buffer WebSocket — à leur lecture (retour LISTENING), ce sont
+       toujours des échos : on les jette aussi.
+    """
+    if not realtime_config.half_duplex:
+        return False
+    if rt is not None and rt.state in (RealtimeState.GENERATING, RealtimeState.SPEAKING):
+        _drop_echo_frame(session_state, "assistant occupe (GENERATING/SPEAKING)")
+        return True
+    mute_until = session_state.get("echo_mute_until")
+    if mute_until is not None and time.monotonic() < mute_until:
+        _drop_echo_frame(session_state, "backlog d'écho post-TTS")
+        return True
+    return False
+
+
 async def _handle_audio_append(websocket: WebSocket, session_state: dict,
                                event: protocol.RealtimeEvent) -> None:
     """``input_audio_buffer.append`` — trame PCM 24 kHz → VAD Silero.
@@ -305,6 +349,10 @@ async def _handle_audio_append(websocket: WebSocket, session_state: dict,
     Émet ``input_audio_buffer.speech_started`` / ``speech_stopped`` selon la
     machine à états VAD. L'utérance clôturée est stockée pour la transcription
     (étape 4).
+
+    Half-duplex anti-écho : pendant que l'assistant génère ou parle (et la
+    fenêtre de vidage qui suit), les trames sont jetées sans passer au VAD —
+    voir :func:`_is_echo_frame_muted`.
     """
     audio_b64 = event.payload.get("audio", "")
     if not audio_b64:
@@ -313,6 +361,10 @@ async def _handle_audio_append(websocket: WebSocket, session_state: dict,
         pcm24 = base64.b64decode(audio_b64)
     except Exception:
         logger.warning("[REALTIME] append : base64 invalide ignoré")
+        return
+
+    # Garde-fou half-duplex : jet des trames d'écho (assistant qui parle).
+    if _is_echo_frame_muted(session_state, _rt(session_state)):
         return
 
     vad = _get_vad(session_state)
@@ -435,7 +487,9 @@ async def _transcribe_pending_audio(websocket: WebSocket, session_state: dict) -
         return
 
     try:
-        transcript = await transcribe_pcm16_24k(pcm24, model_manager)
+        transcript, language_probability = await transcribe_pcm16_24k_with_confidence(
+            pcm24, model_manager
+        )
     except Exception as e:
         logger.error("[REALTIME] Échec de transcription: %s", e)
         await _send_event(
@@ -446,6 +500,27 @@ async def _transcribe_pending_audio(websocket: WebSocket, session_state: dict) -
 
     if not transcript:
         logger.info("[REALTIME] Transcript vide — tour ignoré")
+        return
+
+    # Filet de sécurité anti-écho : rejet des hallucinations Whisper. Un audio
+    # déformé (écho du TTS + latence) produit des probabilités de langue
+    # faibles
+    # (0,17-0,38 observés en prod) alors que la vraie parole dépasse 0,95.
+    min_prob = realtime_config.min_language_probability
+    if (
+        min_prob > 0
+        and language_probability is not None
+        and language_probability < min_prob
+    ):
+        logger.warning(
+            "[REALTIME] Transcript rejeté (probabilité langue=%.2f < %.2f — "
+            "écho probable) : '%.40s'",
+            language_probability, min_prob, transcript,
+        )
+        rt = _rt(session_state)
+        if rt is not None:
+            # TRANSCRIBING → LISTENING sans compter le tour fantôme.
+            rt.on_transcript_rejected()
         return
 
     session_state["last_transcript"] = transcript

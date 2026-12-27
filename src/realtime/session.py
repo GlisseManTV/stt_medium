@@ -197,6 +197,16 @@ class RealtimeSession:
         self._transition(RealtimeState.GENERATING)
         logger.info("[REALTIME] Tour %d — transcript: '%.60s'", self.turn_count, transcript)
 
+    def on_transcript_rejected(self) -> None:
+        """Whisper : transcript rejeté (probabilité de langue faible — écho).
+
+        TRANSCRIBING → LISTENING : le tour fantôme est abandonné SANS
+        incrémenter le compteur de tours ni horodater ``t_transcript``.
+        """
+        logger.info("[REALTIME] Transcript rejeté (anti-écho) — retour à l'écoute")
+        self._transition(RealtimeState.LISTENING)
+        self._schedule_timeout()
+
     def on_tool_call_emitted(self) -> None:
         """Tool call ``generate_chat_completion`` émis vers OWUI."""
         self._current_turn.mark("t_tool_call")

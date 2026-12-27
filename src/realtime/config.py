@@ -40,6 +40,27 @@ class RealtimeConfig:
     # Sensibilité du VAD Silero (probabilité de parole).
     vad_threshold: float = float(os.getenv("REALTIME_VAD_THRESHOLD", "0.5"))
 
+    # ------------------------------------------------------------------
+    # Anti-auto-écho (half-duplex strict)
+    # ------------------------------------------------------------------
+
+    # Half-duplex strict : les trames micro OWUI sont ignorées pendant que
+    # l'assistant génère ou parle (GENERATING/SPEAKING) — sinon le micro
+    # capte la voix du TTS, le VAD la détecte comme parole et Whisper
+    # hallucine ("Продолжение следует...", "Obrigado."...) → boucle d'écho.
+    # Mettre à "false" pour autoriser le barge-in (non géré en V2).
+    half_duplex: bool = _env_bool("REALTIME_HALF_DUPLEX", "true")
+    # Fenêtre de "vidage d'écho" (ms) : le backlog de trames bufferisées
+    # pendant la synthèse TTS/LLM est jeté à leur lecture (retour LISTENING).
+    # La fenêtre est repoussée à chaque trame jetée → le backlog complet est
+    # couvert. 0 désactive le garde post-tour (half-duplex strict seul).
+    echo_guard_ms: int = int(os.getenv("REALTIME_ECHO_GUARD_MS", "1000"))
+    # Probabilité de langue minimale pour accepter un transcript Whisper.
+    # Filet de sécurité : les hallucinations d'écho ont une probabilité
+    # faible (0,17-0,38 observés en prod) alors que la vraie parole dépasse
+    # 0,95. 0 désactive le contrôle.
+    min_language_probability: float = float(os.getenv("REALTIME_MIN_LANGUAGE_PROB", "0.5"))
+
     # Voix XTTS utilisée pour la parole (nom de WAV dans voices/ ou speaker_dir).
     tts_voice: str = os.getenv("REALTIME_TTS_VOICE", "fr_fr_denise")
     # Langue de synthèse passante à XTTS.
