@@ -29,12 +29,11 @@ Le endpoint Realtime `/v1/realtime` fonctionne en deux modes, choisis par `REALT
 - **`pipeline` (V1)** — relais tool call `generate_chat_completion` vers Open WebUI : la réponse est générée par OWUI (mémoire, RAG, tools custom et prompt système OWUI), avec un relay supplémentaire (latence un peu plus élevée). **Aucune URL OWUI côté serveur** : c'est OWUI qui se connecte en WebSocket à ce serveur (auth = `API_KEY` du `.env`).
 - **`direct` (V2)** — le serveur appelle l'infra LLM Strata directement (streaming SSE) : latence minimale, `web_search` SearxNG côté serveur, mais **pas de mémoire ni d'outils OWUI**.
 
+**La bascule = changer `REALTIME_MODE`, c'est tout.** Le compose contient les variables des DEUX modes actives simultanément (aucune ligne à commenter/décommenter) : en mode `pipeline`, le bloc « Realtime LLM (mode direct) » est ignoré, et inversement.
+
 Procédure de bascule (serveur, via Dockge) :
 
-1. Éditer le `compose.yaml` déployé (pile Dockge → Edit Compose) :
-   - passer `REALTIME_MODE=pipeline` (ou `direct`) ;
-   - mode `direct` : décommenter le bloc « Realtime V2 » (`REALTIME_LLM_URL`, `REALTIME_LLM_MODEL`, `REALTIME_TOOLS_ENABLED`, `REALTIME_WEB_SEARCH_*`) ;
-   - mode `pipeline` : ce bloc peut rester commenté (ignoré).
+1. Éditer le `compose.yaml` déployé (pile Dockge → Edit Compose) : passer `REALTIME_MODE=pipeline` (ou `direct`). **Rien d'autre à changer** — `REALTIME_LLM_URL`, `REALTIME_LLM_MODEL`, `REALTIME_TOOLS_ENABLED`, `REALTIME_WEB_SEARCH_*` sont déjà présents et actifs (seules `REALTIME_LLM_API_KEY` et `REALTIME_LLM_EXTRA_BODY` vivent dans le `.env`, lus dans les deux modes).
 2. Redémarrer la pile (Dockge → Restart, ou `docker compose up -d`). Le mode est relu au démarrage du container — jamais en cours de session.
 3. Côté OWUI : aucune modification — la même connexion WebSocket `/v1/realtime?model=stt-realtime` sert aux deux modes.
 

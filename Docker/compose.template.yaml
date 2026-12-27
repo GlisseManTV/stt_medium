@@ -49,6 +49,11 @@ services:
       - TTS_MODEL_DIR=/app/models/tts           # TTS_HOME coqui-tts (XTTS-v2)
 
       # === Realtime Voice (WS /v1/realtime) ===
+      # ★ BASCULE pipeline ↔ direct : UNIQUEMENT REALTIME_MODE=pipeline ou
+      #   REALTIME_MODE=direct, puis redémarrer le container. Rien d'autre à
+      #   changer : toutes les variables des DEUX modes sont actives en même
+      #   temps, les variables de l'autre mode sont simplement ignorées.
+      #   cf. docs/ENV_CONFIG.md « Basculer entre mode pipeline et direct ».
       - REALTIME_ENABLED=true              # Active le endpoint WebSocket /v1/realtime (OpenAI Realtime compatible, pour Open WebUI)
       # --- Bascule pipeline (V1) ↔ direct (V2) ---
       # REALTIME_MODE=pipeline : V1 — relais tool call generate_chat_completion
@@ -57,10 +62,10 @@ services:
       #   côté serveur : c'est OWUI qui se connecte en WebSocket au serveur
       #   (auth = API_KEY du .env), le relay n'a pas d'URL à configurer.
       # REALTIME_MODE=direct : V2 — appel LLM Strata direct (latence minimale,
-      #   web_search SearxNG côté serveur, pas de mémoire OWUI). Décommenter
-      #   le bloc « Realtime V2 » ci-dessous.
-      #   cf. docs/ENV_CONFIG.md « Basculer entre mode pipeline et direct ».
-      - REALTIME_MODE=pipeline             # FIGÉ au démarrage : changer = redémarrer le container.
+      #   web_search SearxNG côté serveur, pas de mémoire OWUI). Utilise le
+      #   bloc « Realtime LLM (mode direct) » ci-dessous — déjà actif, ignoré
+      #   en mode pipeline.
+      - REALTIME_MODE=pipeline             # ★ LA seule variable à changer pour basculer. FIGÉ au démarrage : changer = redémarrer le container.
       - REALTIME_VAD_SILENCE_MS=600        # Silence consécutif (ms) constaté par le VAD Silero pour clôturer un tour de parole
       - REALTIME_VAD_THRESHOLD=0.5         # Sensibilité du VAD Silero (probabilité de parole, 0–1)
       - REALTIME_TTS_VOICE=fr_fr_denise    # Voix XTTS utilisée pour la parole (WAV dans voices/ ou TTS_SPEAKER_DIR)
@@ -73,22 +78,24 @@ services:
       # - REALTIME_SAMPLE_RATE=24000
       # - REALTIME_STT_SAMPLE_RATE=16000
 
-      # === Realtime V2 (mode direct : REALTIME_MODE=direct) ===
-      # Décommenter et remplir pour basculer en mode V2 (LLM Strata hors OWUI).
-      # cf. docs/ENV_CONFIG.md section "Mode direct V2".
-      # - REALTIME_LLM_URL=http://strata:8000/v1          # Requis si mode=direct
-      # - REALTIME_LLM_API_KEY=                           # Clé API Strata (Authorization: Bearer)
-      # - REALTIME_LLM_MODEL=qwen4                        # Nom du modèle de chat
-      # - REALTIME_LLM_EXTRA_BODY={}                      # JSON fusionné dans chaque requête chat, ex. {"chat_template_kwargs": {"enable_thinking": false}}
-      # - REALTIME_TOOLS_ENABLED=false                    # Function calling côté serveur (web_search). FIGÉ au démarrage.
-      # - REALTIME_WEB_SEARCH_API=tavily                  # tavily | searxng | brave
-      # - REALTIME_WEB_SEARCH_API_KEY=                    # Clé Tavily/Brave (inutile pour SearxNG)
-      # - REALTIME_WEB_SEARCH_URL=                        # URL API (SearxNG : http://searx:8080)
-      # - REALTIME_LLM_SYSTEM_PROMPT=                     # Prompt système vocal (défaut intégré si absent)
-      # - REALTIME_LLM_MAX_TOKENS=512
-      # - REALTIME_LLM_TEMPERATURE=0.7
-      # - REALTIME_LLM_TIMEOUT_S=60
-      # - REALTIME_HISTORY_MAX_TOKENS=2000                # FIGÉ : changer = reconfigurer Strata
+      # === Realtime LLM (mode direct UNIQUEMENT — ignoré en mode pipeline) ===
+      # Toutes ces variables sont ACTIVES en permanence : elles ne servent que
+      # si REALTIME_MODE=direct. Adapter les valeurs (URL/modèle Strata,
+      # SearxNG) une seule fois — plus jamais besoin de décommenter quoi que
+      # ce soit. cf. docs/ENV_CONFIG.md section « Mode direct V2 ».
+      - REALTIME_LLM_URL=http://strata:8000/v1             # Base URL infra LLM Strata (OpenAI-compatible). Requis si mode=direct.
+      # REALTIME_LLM_API_KEY / REALTIME_LLM_EXTRA_BODY : à définir dans le .env
+      # (la clé peut contenir des caractères spéciaux, le body est du JSON avec
+      # guillemets — les deux sont plus propres en dotenv que dans environment:).
+      - REALTIME_LLM_MODEL=qwen4                           # Nom du modèle de chat Strata
+      - REALTIME_TOOLS_ENABLED=false                       # Function calling côté serveur (web_search). FIGÉ au démarrage.
+      - REALTIME_WEB_SEARCH_API=searxng                    # tavily | searxng | brave
+      - REALTIME_WEB_SEARCH_URL=http://searx:8080          # URL API (SearxNG : base URL seulement). Clé Tavily/Brave : REALTIME_WEB_SEARCH_API_KEY dans le .env si besoin.
+      - REALTIME_LLM_SYSTEM_PROMPT=                        # Prompt système vocal (défaut intégré vocal si vide)
+      - REALTIME_LLM_MAX_TOKENS=512
+      - REALTIME_LLM_TEMPERATURE=0.7
+      - REALTIME_LLM_TIMEOUT_S=60
+      - REALTIME_HISTORY_MAX_TOKENS=2000                   # FIGÉ : changer = reconfigurer Strata
 
       # === Configuration sortie ===
       - OUTPUT_DIR=/output               # Répertoire de sortie dans le container
