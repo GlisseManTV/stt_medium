@@ -276,7 +276,7 @@ The service is configured through environment variables (see [docs/ENV_CONFIG.md
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `API_KEY` | *(required)* | API key required in the `X-API-Key` header |
-| `MODEL_SIZE` | `large-v3` | Whisper model size |
+| `MODEL_SIZE` | `large-v3-turbo` | Whisper model size (French WER nearly equivalent to `large-v3`, lower latency) |
 | `DEVICE` | `cuda` | Execution device (`cuda` or `cpu`) |
 | `COMPUTE_TYPE` | `float16` | Whisper compute type (`float16`, `int8_float16`, `int8`) |
 | `DEFAULT_MODEL` | `stt` | Model loaded at startup (`stt` or `tts`) |

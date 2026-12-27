@@ -427,7 +427,7 @@ The API uses an API key transmitted via the HTTP header `X-API-Key` (or `Authori
 ```
 
 > [!NOTE]
-> The Whisper model ID reflects the `MODEL_SIZE` environment variable (default: `large-v3`). The `tts-1`/`tts-1-hd` identifiers are accepted for OpenAI client compatibility; the underlying model is XTTS-v2.
+> The Whisper model ID reflects the `MODEL_SIZE` environment variable (default: `large-v3-turbo`). The `tts-1`/`tts-1-hd` identifiers are accepted for OpenAI client compatibility; the underlying model is XTTS-v2.
 
 ### Request Example
 

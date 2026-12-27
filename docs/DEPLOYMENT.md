@@ -43,7 +43,7 @@ services:
       - 9200:9200
     restart: always
     environment:
-      - MODEL_SIZE=large-v3
+      - MODEL_SIZE=large-v3-turbo
       - DEVICE=cuda
       - COMPUTE_TYPE=int8_float16
       - OUTPUT_DIR=/output
@@ -91,7 +91,7 @@ Start the container:
 docker run -d \
   --gpus all \
   -p 9200:9200 \
-  -e MODEL_SIZE=large-v3 \
+  -e MODEL_SIZE=large-v3-turbo \
   -e DEVICE=cuda \
   -e COMPUTE_TYPE=int8_float16 \
   -e OUTPUT_DIR=/output \
@@ -131,7 +131,7 @@ See [docs/ENV_CONFIG.md](ENV_CONFIG.md) for the complete list of variables and r
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MODEL_SIZE` | `large-v3` | Whisper model size |
+| `MODEL_SIZE` | `large-v3-turbo` | Whisper model size (French WER nearly equivalent to `large-v3`, lower latency) |
 | `DEVICE` | `cuda` | Device (`cuda` or `cpu`) |
 | `COMPUTE_TYPE` | `float16` | GPU compute type |
 | `OUTPUT_DIR` | `/rootPath/STT_Output` | Output directory |

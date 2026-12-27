@@ -75,6 +75,8 @@ Dépendances associées (ajoutées à `Docker/requirements.txt`) : `websockets`,
 
 Le serveur appelle l'infra LLM (endpoint OpenAI-compatible) en streaming SSE et streame la réponse phrase par phrase vers OWUI (1er son visé ~1,5-2,5 s). OWUI redevient un simple micro/haut-parleur : ses outils (recherche web, RAG) ne s'appliquent plus sur ce canal — `web_search` est réimplémenté côté serveur (tableau ci-dessous).
 
+Le Whisper sous-jacent est **partagé** avec le mode `pipeline` et la transcription batch via le singleton `MODEL_SIZE` (défaut `large-v3-turbo`) : aucun modèle Whisper additionnel n'est chargé en mode direct V2.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `REALTIME_LLM_URL` | *(vide)* | Base URL de l'infra LLM Strata (ex. `http://strata:8000/v1`). **Requis si mode=direct** (sinon WARN au démarrage et erreur par tour). |
@@ -138,7 +140,7 @@ Faux serveur WS autonome qui journalise le trafic réel d'OWUI (noms d'événeme
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MODEL_SIZE` | `large-v3` | Whisper model size. |
+| `MODEL_SIZE` | `large-v3-turbo` | Whisper model size. Shared by batch transcription, realtime `/v1/realtime` V1 (pipeline) and V2 (direct). Default switched to `large-v3-turbo`: French WER is nearly equivalent to `large-v3` while latency is significantly reduced (decoder with fewer layers). Set `MODEL_SIZE=large-v3` to restore the previous model. |
 | `DEVICE` | `cuda` | Execution device (`cuda` or `cpu`). |
 | `COMPUTE_TYPE` | `float16` | GPU compute type (`float16`, `int8`, `int8_float16`). |
 | `OUTPUT_DIR` | `/rootPath/STT_Output` | Output directory for transcriptions. |
@@ -196,7 +198,7 @@ docker compose up --build -d
 ```bash
 docker run -d \
   --gpus all \
-  -e MODEL_SIZE=large-v3 \
+  -e MODEL_SIZE=large-v3-turbo \
   -e DEVICE=cuda \
   -e COMPUTE_TYPE=int8_float16 \
   -e CHUNK_DURATION=300 \

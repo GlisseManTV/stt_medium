@@ -132,7 +132,7 @@ class TestOpenAIModelsEndpoint:
         response = client.get("/v1/models", headers=auth_headers)
         ids = [m["id"] for m in response.json()["data"]]
 
-        # Whisper selon MODEL_SIZE (config par défaut large-v3)
+        # Whisper selon MODEL_SIZE (config par défaut large-v3-turbo)
         assert any(m.startswith("whisper-") for m in ids)
         # TTS compatible OpenAI
         assert "tts-1" in ids

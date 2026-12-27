@@ -26,7 +26,7 @@ services:
       - .env
     environment:
       # === Configuration du modèle ===
-      - MODEL_SIZE=large-v3              # Taille du modèle : tiny, base, small, medium, large-v3
+      - MODEL_SIZE=large-v3-turbo        # Taille du modèle : tiny, base, small, medium, large-v3, large-v3-turbo
       - DEVICE=cuda                      # Device : cuda (GPU) ou cpu
       - COMPUTE_TYPE=int8_float16        # Type de calcul : float16, int8_float16, int8
       

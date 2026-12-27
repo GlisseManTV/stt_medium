@@ -8,7 +8,7 @@ from typing import Optional
 class STTConfig:
     """STT configuration loaded from environment variables."""
 
-    model_size: str = os.getenv("MODEL_SIZE", "large-v3")
+    model_size: str = os.getenv("MODEL_SIZE", "large-v3-turbo")
     device: str = os.getenv("DEVICE", "cuda")
     compute_type: str = os.getenv("COMPUTE_TYPE", "float16")
     compute_type_fallback: str = os.getenv("COMPUTE_TYPE_FALLBACK", "int8")
