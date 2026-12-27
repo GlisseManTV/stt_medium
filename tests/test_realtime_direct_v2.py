@@ -906,6 +906,146 @@ class TestDirectModeEventLifecycle:
 
 
 # ---------------------------------------------------------------------------
+# Interuption client (response.cancel) + mode REALTIME_PROTOCOL_DEBUG
+# ---------------------------------------------------------------------------
+
+class TestDirectModeCancel:
+    """``response.cancel`` du client OWUI : le tour doit cesser d'émettre.
+
+    Bug prod corrélé : les deltas audio d'une réponse annulée/interrupted
+    sont jetés silencieusement par le client (src/lib/utils/realtime.ts:417-418) ;
+    un serveur qui continue à émettre désynchronise l'état du player et les
+    tours suivants peuvent être marqués « interrupted » à leur naissance.
+    """
+
+    @pytest.mark.asyncio
+    async def test_reponse_deja_annulee_aucun_audio_emis(self, fake_llm, fake_tts,
+                                                         direct_config, monkeypatch):
+        from src.realtime import direct_mode, protocol as protocol_module
+
+        direct_config.split_min_chars = 5
+        counter = {"n": 0}
+
+        def fake_new_id(prefix):
+            counter["n"] += 1
+            return f"{prefix}_fixed_{counter['n']}"
+
+        monkeypatch.setattr(protocol_module, "new_id", fake_new_id)
+        # item = item_fixed_1, response = resp_fixed_2 (déjà annulée côté client).
+        session_state = {"cancelled_response_ids": {"resp_fixed_2"}}
+        fake_llm.scenarios[:] = [[
+            _content_chunk("Bonjour, comment ça va ?"),
+            _done_chunk(),
+        ]]
+
+        ws = FakeWebSocket()
+        await direct_mode.run_direct_turn(ws, session_state, "Salut")
+
+        types = ws.types()
+        # Cycle de vie ouvert puis clos proprement — sans aucun audio/texte.
+        assert types[0] == "response.created"
+        assert types[-1] == "response.done"
+        assert ws.sent[-1]["response"]["status"] == "cancelled"
+        assert protocol.EV_AUDIO_DELTA not in types
+        assert protocol.EV_AUDIO_TRANSCRIPT_DELTA not in types
+        # L'id annulé est retiré de l'état (pas de fuite entre les tours).
+        assert "resp_fixed_2" not in session_state["cancelled_response_ids"]
+
+    @pytest.mark.asyncio
+    async def test_cancel_milieu_de_tour_arrete_le_streaming(self, fake_llm, fake_tts,
+                                                             direct_config, monkeypatch):
+        """Cancel posé après la 1re phrase : la 2e ne doit jamais être émise."""
+        from src.realtime import direct_mode, protocol as protocol_module
+
+        direct_config.split_min_chars = 5
+        counter = {"n": 0}
+
+        def fake_new_id(prefix):
+            counter["n"] += 1
+            return f"{prefix}_fixed_{counter['n']}"
+
+        monkeypatch.setattr(protocol_module, "new_id", fake_new_id)
+        session_state = {"cancelled_response_ids": set()}
+        fake_llm.scenarios[:] = [[
+            _content_chunk("Première phrase. "),
+            _content_chunk("Deuxième phrase jamais entendue."),
+            _done_chunk(),
+        ]]
+
+        # Cancel déclenché dès que la 1re phrase a été synthétisée.
+        ws = FakeWebSocket()
+
+        class _CancelAfterFirstSentence:
+            """Synthèse qui marque la réponse annulée après la 1re phrase."""
+
+            async def __call__(self, text, model_manager, voice=None,
+                               language="fr", speed=1.0):
+                pcm = await original_fake_synthesize(text, model_manager)
+                if len(fake_tts) == 1:
+                    session_state["cancelled_response_ids"].add("resp_fixed_2")
+                return pcm
+
+        async def original_fake_synthesize(text, model_manager, voice=None,
+                                           language="fr", speed=1.0):
+            fake_tts.append(text)
+            return b"\x00\x00" * 2400
+
+        monkeypatch.setattr(direct_mode, "synthesize_text_pcm16",
+                            _CancelAfterFirstSentence())
+        await direct_mode.run_direct_turn(ws, session_state, "Salut")
+
+        types = ws.types()
+        assert types[-1] == "response.done"
+        assert ws.sent[-1]["response"]["status"] == "cancelled"
+        # Une seule phrase synthétisée : la 2e n'a pas été prononcée.
+        assert len(fake_tts) == 1
+
+
+class TestProtocolDebugMode:
+    """``REALTIME_PROTOCOL_DEBUG`` : logs émis/reçus sans base64 complet."""
+
+    @pytest.mark.asyncio
+    async def test_debug_loggue_ids_tailles_et_preview_tronquee(self, fake_llm,
+                                                                fake_tts,
+                                                                direct_config,
+                                                                caplog):
+        import logging
+
+        from src.realtime import direct_mode
+
+        direct_config.protocol_debug = True
+        direct_config.split_min_chars = 5
+        fake_llm.scenarios[:] = [[
+            _content_chunk("Bonjour ça va."),
+            _done_chunk(),
+        ]]
+
+        ws = FakeWebSocket()
+        with caplog.at_level(logging.INFO, logger="src.realtime.direct_mode"):
+            await direct_mode.run_direct_turn(ws, {}, "Salut")
+
+        lines = [r.message for r in caplog.records if "[PROTOCOL]" in r.message]
+        assert lines, "aucune ligne [PROTOCOL] journalisée"
+        # Événement de structure : type + id de réponse.
+        assert any("[PROTOCOL] → response.created" in m and "response.id=" in m
+                   for m in lines)
+        # Deltas audio : ids, taille du payload, prévisualisation tronquée.
+        audio = [m for m in lines
+                 if "[PROTOCOL] → " + protocol.EV_AUDIO_DELTA in m]
+        assert audio, "aucun delta audio journalisé"
+        for line in audio:
+            assert "item_id=" in line and "response_id=" in line
+            assert "content_index=" in line and "output_index=" in line
+            assert "delta_chars=" in line and "pcm_bytes=" in line
+            preview = line.split("preview='", 1)[1].split("'", 1)[0]
+            assert len(preview) <= protocol.PROTOCOL_DEBUG_PREVIEW_CHARS
+        # Le base64 complet ne doit jamais apparaître.
+        full_delta = next(e["delta"] for e in ws.sent
+                          if e["type"] == protocol.EV_AUDIO_DELTA)
+        assert not any(full_delta in line for line in lines)
+
+
+# ---------------------------------------------------------------------------
 # Snapshots de contexte OWUI (conversation.item.create) — ne doivent JAMAIS
 # être synthétisés en TTS (bug prod : 7 phrases anglaises à chaque connexion).
 # ---------------------------------------------------------------------------

@@ -103,7 +103,14 @@ async def _reject(websocket: WebSocket, message: str, code: int) -> None:
 
 
 async def _send_event(websocket: WebSocket, event: protocol.RealtimeEvent) -> None:
-    """Sérialise et envoie un événement serveur au client (best-effort)."""
+    """Sérialise et envoie un événement serveur au client (best-effort).
+
+    En mode ``REALTIME_PROTOCOL_DEBUG``, journalise chaque événement émis
+    (type, ids, taille du payload, prévisualisation tronquée — jamais le
+    base64 complet) pour les tests terrain.
+    """
+    if realtime_config.protocol_debug:
+        logger.info("[REALTIME][PROTOCOL] → %s", protocol.protocol_debug_line(event))
     try:
         await websocket.send_text(event.to_json())
     except Exception as e:
@@ -197,6 +204,8 @@ async def realtime_endpoint(websocket: WebSocket, model: str = None):
             if event is None:
                 logger.warning("[REALTIME] Trame ignorée (JSON invalide): %.100s", raw)
                 continue
+            if realtime_config.protocol_debug:
+                logger.info("[REALTIME][PROTOCOL] ← %s", protocol.protocol_debug_line(event))
 
             await _handle_client_event(websocket, session_state, event)
     except WebSocketDisconnect:
@@ -259,11 +268,25 @@ async def _handle_client_event(websocket: WebSocket, session_state: dict,
     elif event_type == protocol.EV_CONVERSATION_ITEM_CREATE:
         await _handle_conversation_item_create(websocket, session_state, event)
 
-    elif event_type in (
-        protocol.EV_RESPONSE_CREATE,
-        protocol.EV_RESPONSE_CANCEL,
-    ):
-        # Handlers branchés aux étapes 6 à 7 (file TTS, machine à états).
+    elif event_type == protocol.EV_RESPONSE_CANCEL:
+        # Le client OWUI annule la réponse en cours (barge-in / interruption).
+        # Le tour correspondant doit cesser d'émettre de l'audio : sinon les
+        # deltas d'une réponse annulée polluent le lecteur du client et son
+        # jeu d'identifiants « interrupted » (src/lib/utils/realtime.ts:417-418
+        # côté client : les deltas d'une réponse annulée sont jetés silencieusement).
+        response_id = event.payload.get("response_id")
+        if response_id:
+            session_state.setdefault("cancelled_response_ids", set()).add(response_id)
+            logger.info(
+                "[REALTIME] response.cancel reçu (%s) — audio du tour interrompu",
+                response_id,
+            )
+        else:
+            logger.debug("[REALTIME] response.cancel sans response_id — ignoré")
+
+    elif event_type == protocol.EV_RESPONSE_CREATE:
+        # Mode direct : le tour est lancé automatiquement dès la transcription ;
+        # le response.create du Bridge OWUI n'a pas de handler dédié.
         logger.debug("[REALTIME] Événement en attente de handler: %s", event_type)
 
     else:
@@ -500,6 +523,19 @@ async def _transcribe_pending_audio(websocket: WebSocket, session_state: dict) -
 
     if not transcript:
         logger.info("[REALTIME] Transcript vide — tour ignoré")
+        rt = _rt(session_state)
+        if rt is not None:
+            rt.on_transcript_empty()
+        # Événement terminal OBLIGATOIRE après un speech_started : le client
+        # OWUI ne dépause son lecteur audio et ne relâche pas receivingSpeech
+        # que dans le handler conversation.item.input_audio_transcription.*
+        # (src/lib/utils/realtime.ts:360-373 + src/lib/utils/realtime-audio.js:74).
+        # Sans événement terminal, un segment VAD sans parole (silence, écho pur)
+        # laisse le lecteur muet sur les tours suivants (bug prod « un seul
+        # flux audio par ouverture de call »).
+        await _send_event(
+            websocket, protocol.transcription_completed_event(item_id, "")
+        )
         return
 
     # Filet de sécurité anti-écho : rejet des hallucinations Whisper. Un audio
@@ -521,6 +557,12 @@ async def _transcribe_pending_audio(websocket: WebSocket, session_state: dict) -
         if rt is not None:
             # TRANSCRIBING → LISTENING sans compter le tour fantôme.
             rt.on_transcript_rejected()
+        # Même exigence que pour le transcript vide : un événement terminal de
+        # transcription doit clôturer le segment VAD ouvert (speech_started) —
+        # sinon le lecteur audio du client OWUI reste dépassé/muet (bug prod).
+        await _send_event(
+            websocket, protocol.transcription_completed_event(item_id, "")
+        )
         return
 
     session_state["last_transcript"] = transcript

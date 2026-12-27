@@ -207,6 +207,18 @@ class RealtimeSession:
         self._transition(RealtimeState.LISTENING)
         self._schedule_timeout()
 
+    def on_transcript_empty(self) -> None:
+        """Utérance transcrite vide (silence, écho pur) — TRANSCRIBING → LISTENING.
+
+        Aucun tour n'est créé. Côté routes, un événement terminal
+        ``conversation.item.input_audio_transcription.completed`` (transcript
+        vide) est émis pour clôturer le segment VAD ouvert auprès du client
+        OWUI — sans lui, le lecteur audio du client reste bloqué (bug prod).
+        """
+        logger.info("[REALTIME] Transcript vide — retour à l'écoute")
+        self._transition(RealtimeState.LISTENING)
+        self._schedule_timeout()
+
     def on_tool_call_emitted(self) -> None:
         """Tool call ``generate_chat_completion`` émis vers OWUI."""
         self._current_turn.mark("t_tool_call")

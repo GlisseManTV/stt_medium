@@ -420,3 +420,218 @@ class TestDisconnectHandling:
                            for record in caplog.records)
         finally:
             stt_config.api_key = original_key
+
+
+class TestRealtimeMultiTurnDirectMode:
+    """Régression multi-tours du bug prod « un seul flux audio par call ».
+
+    En mode direct sur WebSocket, chaque tour utilisateur doit émettre le
+    cycle de vie complet avec ses deltas audio (ids uniques par tour), et
+    chaque utérance jetée (transcript vide ou rejeté anti-écho) doit émettre
+    un événement terminal ``conversation.item.input_audio_transcription.completed``
+    — sinon le client OWUI laisse son lecteur audio bloqué (dépause impossible :
+    src/lib/utils/realtime.ts:360-373, src/lib/utils/realtime-audio.js:74).
+    """
+
+    @staticmethod
+    def _content(text):
+        from src.realtime.llm_client import LLMChunk
+        return LLMChunk(kind="content", text=text)
+
+    @staticmethod
+    def _done():
+        from src.realtime.llm_client import LLMChunk
+        return LLMChunk(kind="done", finish_reason="stop")
+
+    @staticmethod
+    def _install(monkeypatch, transcripts, scenarios):
+        """Monte l'app WS en mode direct avec VAD/Whisper/LLM/TTS scriptés."""
+        from unittest.mock import MagicMock
+
+        import numpy as np
+
+        import src.realtime.routes as routes_module
+        from src.realtime import direct_mode, vad as vad_module
+        from src.realtime.config import RealtimeConfig
+
+        class ScriptedVAD:
+            def __init__(self, **kwargs):
+                pcm = np.zeros(4800, dtype="<i2").tobytes()
+                self.script = []
+                # +1 segment : le dernier append vérifie la survie de session.
+                for _ in range(len(transcripts) + 1):
+                    self.script.append(
+                        vad_module.VadTurnEvent(vad_module.VAD_SPEECH_STARTED))
+                    self.script.append(
+                        vad_module.VadTurnEvent(vad_module.VAD_SPEECH_STOPPED, pcm))
+
+            def push(self, pcm):
+                pass
+
+            def process(self):
+                return [self.script.pop(0)] if self.script else []
+
+            def force_stop(self):
+                return None
+
+            def reset(self):
+                pass
+
+        calls = []
+
+        async def fake_transcribe(pcm24, model_manager, language=None):
+            text, prob = transcripts.pop(0)
+            calls.append(text)
+            return text, prob
+
+        async def fake_synth(text, model_manager, voice=None, language="fr",
+                             speed=1.0):
+            return b"\x00" * 4800  # 1 chunk de 100 ms
+
+        remaining = list(scenarios)
+
+        class _FakeLLM:
+            def __init__(self, config):
+                pass
+
+            async def stream_chat(self, messages):
+                scenario = remaining.pop(0) if remaining else []
+                for chunk in scenario:
+                    yield chunk
+
+        cfg = RealtimeConfig(mode="direct", split_min_chars=5,
+                             protocol_debug=True)
+        monkeypatch.setattr(routes_module, "realtime_config", cfg)
+        monkeypatch.setattr(direct_mode, "realtime_config", cfg)
+        monkeypatch.setattr(routes_module, "SileroRealtimeVAD",
+                            lambda **kwargs: ScriptedVAD())
+        monkeypatch.setattr(routes_module, "transcribe_pcm16_24k_with_confidence",
+                            fake_transcribe)
+        monkeypatch.setattr(direct_mode, "StrataLLMClient", _FakeLLM)
+        monkeypatch.setattr(direct_mode, "synthesize_text_pcm16", fake_synth)
+
+        fastapi_app = FastAPI()
+        fastapi_app.include_router(realtime_router)
+        fastapi_app.state.model_manager = MagicMock()
+
+        original_key = stt_config.api_key
+        stt_config.api_key = "multi-turn-key"
+        return fastapi_app, cfg, original_key
+
+    @staticmethod
+    def _read_until(ws, stop_type, limit=60):
+        events = []
+        for _ in range(limit):
+            event = json.loads(ws.receive_text())
+            events.append(event)
+            if event["type"] == stop_type:
+                break
+        return events
+
+    def test_multi_tours_audio_et_evenements_terminaux(self, monkeypatch, caplog):
+        import logging
+
+        transcripts = [
+            ("question un", 0.99),      # tour 1 : réponse parlée
+            ("", 0.99),                 # utérance vide : terminal requis
+            ("question deux", 0.99),    # tour 2 : réponse parlée (ids neufs)
+            ("bruit d echo", 0.10),     # rejet anti-écho : terminal requis
+        ]
+        scenarios = [
+            [self._content("Première réponse."), self._done()],
+            [self._content("Deuxième réponse."), self._done()],
+        ]
+        fastapi_app, cfg, original_key = self._install(monkeypatch, transcripts,
+                                                       scenarios)
+        caplog.set_level(logging.INFO, logger="src.realtime.routes")
+        caplog.set_level(logging.INFO, logger="src.realtime.direct_mode")
+        try:
+            with TestClient(fastapi_app) as client:
+                with client.websocket_connect(
+                    "/v1/realtime?model=stt-realtime",
+                    headers={"Authorization": "Bearer multi-turn-key"},
+                ) as ws:
+                    json.loads(ws.receive_text())  # session.created
+
+                    # --- Tour 1 : cycle de vie complet avec audio.
+                    ws.send_text(json.dumps(
+                        {"type": "input_audio_buffer.append", "audio": "AAA="}))
+                    started = json.loads(ws.receive_text())
+                    assert started["type"] == "input_audio_buffer.speech_started"
+                    ws.send_text(json.dumps(
+                        {"type": "input_audio_buffer.append", "audio": "AAA="}))
+                    turn1 = self._read_until(ws, "response.done")
+                    turn1_types = [e["type"] for e in turn1]
+                    assert turn1_types[0] == "input_audio_buffer.speech_stopped"
+                    assert turn1_types[1] == \
+                        "conversation.item.input_audio_transcription.completed"
+                    assert turn1_types[2] == "response.created"
+                    assert "response.output_item.added" in turn1_types
+                    assert "response.content_part.added" in turn1_types
+                    assert "response.output_audio.delta" in turn1_types
+                    assert turn1[-1]["response"]["status"] == "completed"
+                    turn1_resp_id = next(
+                        e["response"]["id"] for e in turn1
+                        if e["type"] == "response.created")
+
+                    # --- Utérance vide : terminal émis, aucun tour lancé.
+                    ws.send_text(json.dumps(
+                        {"type": "input_audio_buffer.append", "audio": "AAA="}))
+                    json.loads(ws.receive_text())  # speech_started
+                    ws.send_text(json.dumps(
+                        {"type": "input_audio_buffer.append", "audio": "AAA="}))
+                    empty_events = self._read_until(
+                        ws, "conversation.item.input_audio_transcription.completed")
+                    assert [e["type"] for e in empty_events] == [
+                        "input_audio_buffer.speech_stopped",
+                        "conversation.item.input_audio_transcription.completed",
+                    ]
+                    assert empty_events[-1]["transcript"] == ""
+
+                    # --- Tour 2 : même séquence complète, ids neufs.
+                    ws.send_text(json.dumps(
+                        {"type": "input_audio_buffer.append", "audio": "AAA="}))
+                    json.loads(ws.receive_text())  # speech_started
+                    ws.send_text(json.dumps(
+                        {"type": "input_audio_buffer.append", "audio": "AAA="}))
+                    turn2 = self._read_until(ws, "response.done")
+                    turn2_types = [e["type"] for e in turn2]
+                    assert "response.output_audio.delta" in turn2_types
+                    assert turn2[-1]["response"]["status"] == "completed"
+                    turn2_resp_id = next(
+                        e["response"]["id"] for e in turn2
+                        if e["type"] == "response.created")
+                    assert turn1_resp_id != turn2_resp_id
+
+                    # --- Rejet anti-écho : terminal émis, session vivante.
+                    ws.send_text(json.dumps(
+                        {"type": "input_audio_buffer.append", "audio": "AAA="}))
+                    json.loads(ws.receive_text())  # speech_started
+                    ws.send_text(json.dumps(
+                        {"type": "input_audio_buffer.append", "audio": "AAA="}))
+                    rejected = self._read_until(
+                        ws, "conversation.item.input_audio_transcription.completed")
+                    assert rejected[-1]["type"] == \
+                        "conversation.item.input_audio_transcription.completed"
+                    assert rejected[-1]["transcript"] == ""
+
+                    # La session survit : un response.cancel est accepté sans
+                    # tuer la connexion.
+                    ws.send_text(json.dumps({
+                        "type": "response.cancel", "response_id": turn2_resp_id,
+                    }))
+                    ws.send_text(json.dumps(
+                        {"type": "input_audio_buffer.append", "audio": "AAA="}))
+                    started3 = json.loads(ws.receive_text())
+                    assert started3["type"] == "input_audio_buffer.speech_started"
+        finally:
+            stt_config.api_key = original_key
+
+        # Mode debug protocole : événements reçus (←) ET émis (→) journalisés.
+        debug_lines = [r.message for r in caplog.records if "[PROTOCOL]" in r.message]
+        assert any(m.startswith("[REALTIME][PROTOCOL] ←") for m in debug_lines)
+        assert any(m.startswith("[REALTIME][PROTOCOL] →") for m in debug_lines)
+        assert any("input_audio_buffer.append" in m for m in debug_lines
+                   if "[PROTOCOL] ←" in m)
+        assert any("response.output_audio.delta" in m for m in debug_lines
+                   if "[REALTIME][PROTOCOL] →" in m)

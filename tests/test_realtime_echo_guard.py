@@ -228,7 +228,15 @@ class TestHalfDuplexMuting:
 class TestConfidenceGating:
     @pytest.mark.asyncio
     async def test_low_confidence_transcript_rejected(self, monkeypatch):
-        """Hallucination d'écho (prob. 0,17) : aucun événement, tour abandonné."""
+        """Hallucination d'écho (prob. 0,17) : tour abandonné + terminal émis.
+
+        Le rejet ne publie JAMAIS le transcript fantôme, mais doit émettre un
+        événement terminal ``conversation.item.input_audio_transcription.completed``
+        (transcript vide) : le segment VAD ouvert par ``speech_started`` doit
+        être clôturé auprès du client OWUI, sinon son lecteur audio reste
+        bloqué sur les tours suivants (bug prod « un seul flux audio par call »,
+        cf. src/lib/utils/realtime.ts:360-373 + realtime-audio.js:74).
+        """
         monkeypatch.setattr(realtime_config, "min_language_probability", 0.5)
 
         async def ghost_transcribe(pcm24, model_manager, language=None):
@@ -252,7 +260,15 @@ class TestConfidenceGating:
         # Rejet propre : retour à l'écoute, aucun transcript publié, pas de tour.
         assert rt.calls == ["rejected"]
         assert rt.state == RealtimeState.LISTENING
-        assert ws.sent == []
+        # Seul l'événement terminal (transcript vide) est publié — jamais le
+        # transcript fantôme, jamais de tour.
+        assert len(ws.sent) == 1
+        terminal = ws.sent[0]
+        assert terminal["type"] == \
+            "conversation.item.input_audio_transcription.completed"
+        assert terminal["item_id"] == "item_1"
+        assert terminal["transcript"] == ""
+        assert "Продолжение" not in json.dumps(terminal)
         assert "last_transcript" not in session_state
 
     @pytest.mark.asyncio

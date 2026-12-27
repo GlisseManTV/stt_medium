@@ -702,6 +702,7 @@ IDLE → LISTENING → CAPTURING → (600 ms silence) → TRANSCRIBING → GENER
 1. User speaks → `input_audio_buffer.speech_started` (Silero VAD).
 2. Silence (600 ms, `REALTIME_VAD_SILENCE_MS`) → `input_audio_buffer.speech_stopped`.
 3. Whisper (shared model) → `conversation.item.input_audio_transcription.completed` (OWUI adds the message to the chat).
+   - **Discarded utterances also emit a terminal event**: an empty transcript or a transcript rejected by the language-probability guard (`REALTIME_MIN_LANGUAGE_PROB`, echo hallucinations) still emits `conversation.item.input_audio_transcription.completed` with an **empty** transcript — never the ghost text, never a turn. This is mandatory: the OWUI client only releases its audio player (`paused` flag) and its `receivingSpeech` state inside the `conversation.item.input_audio_transcription.*` handler (Open WebUI `src/lib/utils/realtime.ts:360-373` + `src/lib/utils/realtime-audio.js:74`). A `speech_started` without a terminal event leaves the client's audio path stuck and silences every following turn in the same call.
 4. Server calls Strata LLM directly (streaming SSE) → sentences split incrementally.
 5. Each sentence: XTTS (shared model) → `response.output_audio.delta` (PCM 24 kHz base64, ~100 ms chunks).
 6. Turn ends with the full lifecycle sequence (see below).
@@ -732,6 +733,19 @@ response.done                             ← end of turn (includes output array
 
 > **Important**: All IDs (`response_id`, `item_id`) are unique per turn. OWUI uses `response.output_item.added` to allocate an audio buffer for each response — without it, audio from subsequent turns is silently discarded.
 
+#### Interruption (`response.cancel`)
+
+The OWUI client may cancel the running response (barge-in). The server tracks the cancelled `response_id` and stops emitting audio deltas / transcript deltas for it immediately; the turn is then closed with `response.done` carrying `"status": "cancelled"` (the client shows no error for that status). This keeps the server and the client response state machines in sync — a server that keeps streaming a cancelled response desynchronizes the client player and can mark the *next* response as interrupted at birth (silent audio from turn 2 onward).
+
+#### Protocol debug mode (`REALTIME_PROTOCOL_DEBUG=true`)
+
+Logs every event sent (→) and received (←) on the WebSocket: type, ids (`item_id`, `response_id`, `output_index`, `content_index`), payload size in bytes and a preview truncated to 32 characters — the base64 audio payload is **never** logged. Use it to reconcile server logs with the exact client event stream during field tests:
+
+```
+[REALTIME][PROTOCOL] → response.output_audio.delta item_id=item_… response_id=resp_… output_index=0 content_index=0 delta_chars=6400 preview='AAAAAAAA…' pcm_bytes=4800
+[REALTIME][PROTOCOL] ← input_audio_buffer.append audio_chars=2560 preview='…' pcm_bytes=1920
+```
+
 ### Events (subset)
 
 | Direction | Event | Description |
@@ -739,10 +753,11 @@ response.done                             ← end of turn (includes output array
 | client → server | `session.update` | Audio format, turn_detection, transcription, tools, instructions → answered with `session.updated` |
 | client → server | `input_audio_buffer.append` | Base64 PCM 24 kHz frame |
 | client → server | `input_audio_buffer.commit` / `clear` | Forced end of turn / cancellation |
-| client → server | `conversation.item.create` | `generate_chat_completion` result from OWUI → spoken |
+| client → server | `conversation.item.create` | `generate_chat_completion` result from OWUI → spoken (context snapshot in direct mode) |
+| client → server | `response.cancel` | Client cancels the running response → audio deltas stop, turn closed with `response.done` status `cancelled` |
 | server → client | `session.created` / `session.updated` | Session lifecycle |
 | server → client | `input_audio_buffer.speech_started` / `speech_stopped` / `committed` / `cleared` | VAD + buffer |
-| server → client | `conversation.item.input_audio_transcription.completed` | Whisper transcript |
+| server → client | `conversation.item.input_audio_transcription.completed` | Whisper transcript (empty transcript = terminal event for discarded/echo utterances) |
 | server → client | `response.created` | Start of a response turn |
 | server → client | `response.output_item.added` | New output item (allocates audio buffer) |
 | server → client | `response.content_part.added` | Audio content part started |
@@ -751,7 +766,7 @@ response.done                             ← end of turn (includes output array
 | server → client | `response.output_audio.delta` / `.done` | PCM 24 kHz base64 chunks |
 | server → client | `response.content_part.done` | Audio content part complete |
 | server → client | `response.output_item.done` | Output item finalized |
-| server → client | `response.done` | End of turn (includes `output` array) |
+| server → client | `response.done` | End of turn (includes `output` array; status `completed` or `cancelled`) |
 | server → client | `error` | OpenAI-shaped errors (auth, transcription, TTS...) |
 
 ### Session safeguards

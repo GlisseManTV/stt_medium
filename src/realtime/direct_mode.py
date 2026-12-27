@@ -47,6 +47,16 @@ logger = logging.getLogger(__name__)
 _MAX_TOOL_ROUNDS = int(os.getenv("REALTIME_LLM_MAX_TOOL_ROUNDS", "3"))
 
 
+class _TurnCancelled(Exception):
+    """Tour interrompu par un ``response.cancel`` du client (barge-in OWUI).
+
+    Lever dès qu'un chunk/phrase est sur le point d'être émis pour une
+    réponse annulée : le client OWUI jette silencieusement les deltas audio
+    d'une réponse marquée « interrupted » (src/lib/utils/realtime.ts:417-418),
+    continuer à émettre ne ferait que polluer le flux sans être joué.
+    """
+
+
 def get_history(session_state: dict) -> BoundedHistory:
     """Retourne (ou crée) l'historique borné de la session."""
     history = session_state.get("llm_history")
@@ -79,6 +89,13 @@ async def run_direct_turn(websocket: Any, session_state: dict,
 
     item_id = protocol.new_id("item")
     response_id = protocol.new_id("resp")
+    cancelled = session_state.setdefault("cancelled_response_ids", set())
+
+    def _raise_if_cancelled() -> None:
+        """Interrompt le tour si le client a annulé cette réponse."""
+        if response_id in cancelled:
+            raise _TurnCancelled(response_id)
+
     await _send(websocket, protocol.response_created_event(response_id))
     # Cycle de vie complet requis par OWUI Bridge >= 0.12 : sans ces événements,
     # le client n'alloue pas de buffer audio pour les tours suivants (bug prod).
@@ -94,6 +111,7 @@ async def run_direct_turn(websocket: Any, session_state: dict,
 
     async def emit_sentence(sentence: str) -> None:
         """Prononce une phrase (transcript delta + audio chunks 24 kHz)."""
+        _raise_if_cancelled()
         await _send(websocket, protocol.audio_transcript_delta_event(
             sentence, item_id=item_id, response_id=response_id))
         pcm = await synthesize_text_pcm16(
@@ -102,6 +120,7 @@ async def run_direct_turn(websocket: Any, session_state: dict,
             language=realtime_config.tts_language,
         )
         for chunk in iter_pcm_chunks(pcm):
+            _raise_if_cancelled()
             await _send(websocket, protocol.audio_delta_event(
                 base64.b64encode(chunk).decode("ascii"),
                 item_id=item_id, response_id=response_id))
@@ -117,6 +136,25 @@ async def run_direct_turn(websocket: Any, session_state: dict,
         final_text = await _stream_and_speak(
             websocket, session_state, history, emit_sentence, splitter,
         )
+        # Fin de flux : dernières phrases (dans le try : un response.cancel
+        # reçu pendant ce flush doit interrompre le tour proprement).
+        for sentence in splitter.flush():
+            await emit_sentence(sentence)
+    except _TurnCancelled:
+        # Barge-in OWUI : response.cancel reçu pour cette réponse. On cesse
+        # d'émettre et on clôt proprement le cycle de vie (response.done avec
+        # status "cancelled" — le client n'affiche alors aucune erreur).
+        cancelled.discard(response_id)
+        logger.info(
+            "[REALTIME] Tour annulé par le client (response.cancel) — "
+            "réponse %s interrompue après %d phrase(s)",
+            response_id, len(spoken_text),
+        )
+        await _send(websocket, protocol.response_done_event(
+            response_id, status="cancelled"))
+        if rt is not None:
+            rt.on_turn_complete()
+        return
     except StrataLLMError as e:
         logger.error("[REALTIME] LLM direct échoué: %s", e)
         await _send(websocket, protocol.error_event(
@@ -131,10 +169,6 @@ async def run_direct_turn(websocket: Any, session_state: dict,
         if rt is not None:
             rt.on_turn_complete()
         return
-
-    # Fin de flux : dernières phrases + accusés de fin.
-    for sentence in splitter.flush():
-        await emit_sentence(sentence)
 
     full_text = " ".join(spoken_text).strip()
     if final_text:
@@ -251,7 +285,14 @@ async def _flush_before_tools(splitter: SentenceSplitter, emit_sentence) -> None
 
 
 async def _send(websocket: Any, event: protocol.RealtimeEvent) -> None:
-    """Sérialise et envoie un événement (best-effort, comme routes._send_event)."""
+    """Sérialise et envoie un événement (best-effort, comme routes._send_event).
+
+    En mode ``REALTIME_PROTOCOL_DEBUG``, journalise chaque événement émis
+    (type, ids, taille du payload, prévisualisation tronquée — jamais le
+    base64 complet) pour les tests terrain.
+    """
+    if realtime_config.protocol_debug:
+        logger.info("[REALTIME][PROTOCOL] → %s", protocol.protocol_debug_line(event))
     try:
         await websocket.send_text(event.to_json())
     except Exception as e:

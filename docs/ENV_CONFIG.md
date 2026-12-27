@@ -71,6 +71,7 @@ Provider Realtime compatible OpenAI Realtime API pour Open WebUI (pipeline V1 : 
 | `REALTIME_SAMPLE_RATE` | `24000` | Fréquence PCM imposée par OWUI (les deux sens). Ne pas changer. |
 | `REALTIME_STT_SAMPLE_RATE` | `16000` | Fréquence d'entrée native de Whisper (resample 24k → 16k interne). Ne pas changer. |
 | `REALTIME_MODEL_ID` | `stt-realtime` | Identifiant du Voice Model déclaré dans `/v1/models` et attendu par OWUI. |
+| `REALTIME_PROTOCOL_DEBUG` | `false` | Mode diagnostic protocole : journalise chaque événement émis (`→`) et reçu (`←`) sur le WebSocket Realtime — type, ids (`item_id`, `response_id`, `output_index`, `content_index`), taille du payload en octets et prévisualisation tronquée à 32 caractères (le base64 audio complet n'est **jamais** journalisé). À activer pour les tests terrain (diagnostic du bug « un seul flux audio par ouverture de call »). |
 
 Dépendances associées (ajoutées à `Docker/requirements.txt`) : `websockets`, `silero-vad`, `soxr`, `numpy`, `httpx` (mode direct).
 

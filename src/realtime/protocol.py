@@ -20,6 +20,7 @@ Les payloads audio sont du PCM 16 bits / 24 kHz / mono encodé en base64
 au protocole WebSocket Realtime d'OpenAI.
 """
 
+import base64
 import json
 import uuid
 from dataclasses import dataclass, field
@@ -358,18 +359,23 @@ def audio_done_event(item_id: Optional[str] = None,
 
 def response_done_event(response_id: Optional[str] = None,
                         item_id: Optional[str] = None,
-                        transcript: Optional[str] = None) -> RealtimeEvent:
+                        transcript: Optional[str] = None,
+                        status: str = "completed") -> RealtimeEvent:
     """``response.done`` — fin d'un tour de réponse complet.
 
     Inclut le tableau ``output`` avec l'item et le transcript complet, comme
     l'exige la spec OpenAI Realtime API. OWUI l'utilise pour valider que la
     réponse est bien terminée et réinitialiser son player audio.
+
+    ``status`` : ``"completed"`` (défaut) ou ``"cancelled"`` (tour interrompu
+    par un ``response.cancel`` du client — le client OWUI n'affiche alors
+    aucune erreur, contrairement aux statuts ``failed``/``incomplete``).
     """
     resp_id = response_id or new_id("resp")
     response_obj: Dict[str, Any] = {
         "id": resp_id,
         "object": "realtime.response",
-        "status": "completed",
+        "status": status,
     }
     # Inclure l'output si un item_id/transcript est fourni (spec OpenAI).
     if item_id is not None and transcript is not None:
@@ -384,6 +390,54 @@ def response_done_event(response_id: Optional[str] = None,
             },
         ]
     return RealtimeEvent(EV_RESPONSE_DONE, {"response": response_obj})
+
+
+# Nombre de caractères de prévisualisation des payloads dans les logs du mode
+# REALTIME_PROTOCOL_DEBUG (le base64 complet n'est jamais journalisé).
+PROTOCOL_DEBUG_PREVIEW_CHARS = 32
+
+# Champs d'identification reproduits tels quels dans les logs de diagnostic.
+_PROTOCOL_DEBUG_ID_FIELDS = ("item_id", "response_id", "output_index",
+                             "content_index", "call_id")
+
+# Champs « payload » dont on journalise la taille + une prévisualisation.
+_PROTOCOL_DEBUG_PAYLOAD_FIELDS = ("delta", "audio", "transcript")
+
+
+def protocol_debug_line(event: "RealtimeEvent") -> str:
+    """Ligne compacte pour ``REALTIME_PROTOCOL_DEBUG`` (jamais de base64 complet).
+
+    Format : ``<type> item_id=… response_id=… output_index=… content_index=…
+    delta_bytes=<n> preview='<32 car. max>' …``. Utilisée pour les événements
+    émis (→) et reçus (←) afin de recoller les logs serveur avec l'état du
+    client OWUI lors des tests terrain.
+    """
+    payload = event.payload
+    parts = [event.type]
+    for key in _PROTOCOL_DEBUG_ID_FIELDS:
+        if key in payload:
+            parts.append(f"{key}={payload[key]}")
+    response = payload.get("response")
+    if isinstance(response, dict) and "id" in response:
+        parts.append(f"response.id={response['id']}")
+        parts.append(f"response.status={response.get('status')}")
+    item = payload.get("item")
+    if isinstance(item, dict) and "id" in item:
+        parts.append(f"item.id={item['id']}")
+    for key in _PROTOCOL_DEBUG_PAYLOAD_FIELDS:
+        value = payload.get(key)
+        if not isinstance(value, str):
+            continue
+        preview = value[:PROTOCOL_DEBUG_PREVIEW_CHARS]
+        parts.append(f"{key}_chars={len(value)} preview={preview!r}")
+        if key in ("delta", "audio"):
+            try:
+                pcm = base64.b64decode(value, validate=False)
+            except Exception:  # pragma: no cover — base64 invalide : taille inconnue
+                pcm = None
+            if pcm is not None:
+                parts.append(f"pcm_bytes={len(pcm)}")
+    return " ".join(parts)
 
 
 def error_event(message: str, error_type: str = "server_error",

@@ -140,5 +140,17 @@ class RealtimeConfig:
     # Modèle déclaré pour l'endpoint (Voice Model côté OWUI).
     realtime_model_id: str = os.getenv("REALTIME_MODEL_ID", "stt-realtime")
 
+    # ------------------------------------------------------------------
+    # Mode diagnostic protocole (tests terrain)
+    # ------------------------------------------------------------------
+
+    # Journalise chaque événement émis (→) et reçu (←) vers/depuis le client :
+    # type, ids (item_id, response_id, output_index, content_index), taille du
+    # payload en octets et prévisualisation tronquée à 32 caractères — le
+    # base64 audio complet n'est JAMAIS journalisé. Permet de recoller les
+    # logs serveur exacts avec l'état du client OWUI lors des prochains tests
+    # (bug « un seul flux audio par ouverture de call »).
+    protocol_debug: bool = _env_bool("REALTIME_PROTOCOL_DEBUG", "false")
+
 
 realtime_config = RealtimeConfig()
