@@ -27,6 +27,7 @@ import json
 import logging
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocketState
 
 from src.stt.config import config as stt_config
 
@@ -108,6 +109,23 @@ async def _send_event(websocket: WebSocket, event: protocol.RealtimeEvent) -> No
         logger.debug("[REALTIME] Envoi impossible (%s): %s", event.type, e)
 
 
+def _is_disconnect_error(e: Exception) -> bool:
+    """True si l'exception signale une connexion déjà fermée (fin normale).
+
+    Starlette lève ``RuntimeError('WebSocket is not connected. Need to call
+    "accept" first.')`` sur ``receive_text``/``send`` quand l'état ASGI n'est
+    plus CONNECTED (close déjà émis, client parti) — ce n'est PAS une erreur
+    serveur : elle doit être journalisée en INFO/DEBUG, jamais en ERROR.
+    """
+    msg = str(e).lower()
+    return (
+        "not connected" in msg
+        or "close message" in msg
+        or "disconnect" in msg
+        or isinstance(e, (ConnectionError, WebSocketDisconnect))
+    )
+
+
 @realtime_router.websocket("/v1/realtime")
 async def realtime_endpoint(websocket: WebSocket, model: str = None):
     """Endpoint Realtime — handshake, auth bearer et cycle de vie de session.
@@ -163,6 +181,16 @@ async def realtime_endpoint(websocket: WebSocket, model: str = None):
 
     try:
         while True:
+            # Fermeture déjà amorcée (timeout d'inactivité, erreur, client
+            # parti) : l'état ASGI n'est plus CONNECTED et ``receive_text``
+            # lève un RuntimeError au lieu d'un WebSocketDisconnect — on sort
+            # proprement de la boucle (le finally relâche le verrou manager).
+            if websocket.application_state is not WebSocketState.CONNECTED:
+                logger.info(
+                    "[REALTIME] Connexion déjà fermée — sortie de la boucle "
+                    "(session %s)", session_id,
+                )
+                break
             raw = await websocket.receive_text()
             event = protocol.parse_event(raw)
             if event is None:
@@ -174,15 +202,21 @@ async def realtime_endpoint(websocket: WebSocket, model: str = None):
         logger.info("[REALTIME] Déconnexion client — session %s (%d tours)",
                     session_id, session_state["turn_count"])
     except Exception as e:
-        logger.error("[REALTIME] Erreur session %s: %s", session_id, e)
-        await _send_event(
-            websocket,
-            protocol.error_event(str(e), error_type="server_error"),
-        )
-        try:
-            await websocket.close(code=_WS_CLOSE_SERVER_ERROR)
-        except Exception:
-            pass
+        if _is_disconnect_error(e):
+            # Client déjà parti (send/receive après close) : fin normale de
+            # session — pas d'événement error à émettre, pas de close forcé.
+            logger.info("[REALTIME] Client déconnecté (session %s): %s",
+                        session_id, e)
+        else:
+            logger.error("[REALTIME] Erreur session %s: %s", session_id, e)
+            await _send_event(
+                websocket,
+                protocol.error_event(str(e), error_type="server_error"),
+            )
+            try:
+                await websocket.close(code=_WS_CLOSE_SERVER_ERROR)
+            except Exception:
+                pass
     finally:
         # Relâchement du verrou ModelManager + annulation du watchdog.
         await rt_session.close()
@@ -527,11 +561,15 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
             language=realtime_config.tts_language,
         )
     except Exception as e:
-        logger.error("[REALTIME] Échec de synthèse du résultat OWUI: %s", e)
-        await _send_event(
-            websocket,
-            protocol.error_event(f"TTS failed: {e}", error_type="server_error"),
-        )
+        if _is_disconnect_error(e):
+            # Client parti pendant la synthèse : fin normale, pas une erreur.
+            logger.debug("[REALTIME] Client déconnecté pendant la synthèse: %s", e)
+        else:
+            logger.error("[REALTIME] Échec de synthèse du résultat OWUI: %s", e)
+            await _send_event(
+                websocket,
+                protocol.error_event(f"TTS failed: {e}", error_type="server_error"),
+            )
         if rt is not None:
             # Échec de synthèse : retour à l'écoute (la session continue).
             rt.on_turn_complete()

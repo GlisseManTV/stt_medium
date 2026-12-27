@@ -314,3 +314,106 @@ class TestRealtimeSessionLifecycle:
                 ws.send_text(json.dumps({"type": "session.update", "session": {}}))
                 updated = json.loads(ws.receive_text())
                 assert updated["type"] == "session.updated"
+
+
+class TestDisconnectHandling:
+    """Fin de session après fermeture client : ni ERROR ni close forcé.
+
+    Reproduit le bug prod : ``[ERROR] Erreur session sess_xxx: WebSocket is
+    not connected. Need to call "accept" first.`` — Starlette lève un
+    ``RuntimeError`` sur ``receive_text`` quand l'état ASGI n'est plus
+    CONNECTED (au lieu de ``WebSocketDisconnect``). Cela doit être traité
+    comme une déconnexion normale (INFO), sans événement ``error`` ni
+    close 1011, et le verrou ModelManager doit être relâché.
+    """
+
+    class _FakeWS:
+        """Faux WebSocket ASGI minimal pour ``realtime_endpoint``."""
+
+        def __init__(self):
+            from types import SimpleNamespace
+            from starlette.websockets import WebSocketState
+
+            self.headers = {}
+            self.client = ("127.0.0.1", 5555)
+            self.sent = []
+            self.close_calls = []
+            self.app = SimpleNamespace(state=SimpleNamespace(model_manager=None))
+            self.state = SimpleNamespace()
+            self.application_state = WebSocketState.CONNECTED
+            self._pending = [json.dumps({"type": "session.update", "session": {}})]
+
+        async def accept(self):
+            pass
+
+        async def send_text(self, text):
+            self.sent.append(json.loads(text))
+
+        async def receive_text(self):
+            if self._pending:
+                return self._pending.pop(0)
+            raise RuntimeError(
+                'WebSocket is not connected. Need to call "accept" first.')
+
+        async def close(self, code=1000, **kwargs):
+            self.close_calls.append(code)
+
+    @pytest.mark.asyncio
+    async def test_runtime_error_après_fermeture_journalisé_en_info(
+            self, caplog, monkeypatch):
+        import logging
+
+        import src.realtime.routes as routes_module
+        from src.stt.config import config as stt_config
+
+        original_key = stt_config.api_key
+        stt_config.api_key = ""  # Pas de vérification (serveur local).
+        try:
+            ws = self._FakeWS()
+            caplog.set_level(logging.INFO, logger="src.realtime.routes")
+            await routes_module.realtime_endpoint(ws)
+
+            types = [event["type"] for event in ws.sent]
+            # Handshake + accusé de session.update uniquement : aucun
+            # événement error émis sur la connexion morte.
+            assert types == ["session.created", "session.updated"]
+            assert ws.close_calls == []  # Pas de close forcé (1011).
+            assert not any(record.levelno >= logging.ERROR
+                           for record in caplog.records)
+        finally:
+            stt_config.api_key = original_key
+
+    @pytest.mark.asyncio
+    async def test_boucle_interrompue_quand_etat_deconnecté(self, caplog):
+        import logging
+
+        import src.realtime.routes as routes_module
+        from starlette.websockets import WebSocketState
+        from src.stt.config import config as stt_config
+
+        original_key = stt_config.api_key
+        stt_config.api_key = ""
+        try:
+            ws = self._FakeWS()
+
+            original_send = ws.send_text
+
+            async def send_and_close(text):
+                await original_send(text)
+                if json.loads(text)["type"] == "session.updated":
+                    # Simulation : la connexion a été fermée pendant le
+                    # traitement (timeout d'inactivité, client parti) —
+                    # l'état ASGI n'est plus CONNECTED.
+                    ws.application_state = WebSocketState.DISCONNECTED
+
+            ws.send_text = send_and_close
+            caplog.set_level(logging.INFO, logger="src.realtime.routes")
+            await routes_module.realtime_endpoint(ws)
+
+            types = [event["type"] for event in ws.sent]
+            assert "error" not in types
+            assert ws.close_calls == []
+            assert not any(record.levelno >= logging.ERROR
+                           for record in caplog.records)
+        finally:
+            stt_config.api_key = original_key
