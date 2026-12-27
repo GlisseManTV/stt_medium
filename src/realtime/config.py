@@ -52,8 +52,11 @@ class RealtimeConfig:
     half_duplex: bool = _env_bool("REALTIME_HALF_DUPLEX", "true")
     # Fenêtre de "vidage d'écho" (ms) : le backlog de trames bufferisées
     # pendant la synthèse TTS/LLM est jeté à leur lecture (retour LISTENING).
-    # La fenêtre est repoussée à chaque trame jetée → le backlog complet est
-    # couvert. 0 désactive le garde post-tour (half-duplex strict seul).
+    # IMPORTANT : deadline FIXE posée en fin de tour — la fenêtre n'est
+    # JAMAIS repoussée trame par trame. Le client OWUI streame ses trames
+    # micro en continu (une toutes les 40 ms) : un report à chaque trame
+    # jetée garderait le micro muet indéfiniment (bug prod « mute
+    # permanente après le 1er tour »). 0 désactive le garde post-tour.
     echo_guard_ms: int = int(os.getenv("REALTIME_ECHO_GUARD_MS", "1000"))
     # Probabilité de langue minimale pour accepter un transcript Whisper.
     # Filet de sécurité : les hallucinations d'écho ont une probabilité

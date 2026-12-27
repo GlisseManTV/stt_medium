@@ -4,7 +4,7 @@ Couvre les événements échangés entre Open WebUI (client) et notre serveur :
 
 Client → serveur :
     session.update, input_audio_buffer.append/commit/clear,
-    conversation.item.create, response.create, response.cancel
+    conversation.item.create/delete/truncate, response.create, response.cancel
 
 Serveur → client :
     session.created, session.updated,
@@ -36,6 +36,11 @@ EV_INPUT_AUDIO_APPEND = "input_audio_buffer.append"
 EV_INPUT_AUDIO_COMMIT = "input_audio_buffer.commit"
 EV_INPUT_AUDIO_CLEAR = "input_audio_buffer.clear"
 EV_CONVERSATION_ITEM_CREATE = "conversation.item.create"
+# Événements client émis par le Bridge OWUI ( snapshots de contexte remplacés
+# et signal de lecture réelle après barge-in) : reconnus et journalisés, sans
+# action côté serveur.
+EV_CONVERSATION_ITEM_DELETE = "conversation.item.delete"
+EV_CONVERSATION_ITEM_TRUNCATE = "conversation.item.truncate"
 EV_RESPONSE_CREATE = "response.create"
 EV_RESPONSE_CANCEL = "response.cancel"
 
@@ -79,7 +84,8 @@ EV_AUDIO_DONE_LEGACY = "response.audio.done"
 KNOWN_EVENT_TYPES = frozenset({
     EV_SESSION_UPDATE, EV_INPUT_AUDIO_APPEND, EV_INPUT_AUDIO_COMMIT,
     EV_INPUT_AUDIO_CLEAR, EV_CONVERSATION_ITEM_CREATE, EV_RESPONSE_CREATE,
-    EV_RESPONSE_CANCEL, EV_SESSION_CREATED, EV_SESSION_UPDATED,
+    EV_RESPONSE_CANCEL, EV_CONVERSATION_ITEM_DELETE, EV_CONVERSATION_ITEM_TRUNCATE,
+    EV_SESSION_CREATED, EV_SESSION_UPDATED,
     EV_SPEECH_STARTED, EV_SPEECH_STOPPED, EV_INPUT_AUDIO_COMMITTED,
     EV_INPUT_AUDIO_CLEARED, EV_TRANSCRIPTION_COMPLETED, EV_RESPONSE_CREATED,
     EV_RESPONSE_OUTPUT_ITEM_ADDED, EV_RESPONSE_CONTENT_PART_ADDED,

@@ -90,11 +90,18 @@ async def run_direct_turn(websocket: Any, session_state: dict,
     item_id = protocol.new_id("item")
     response_id = protocol.new_id("resp")
     cancelled = session_state.setdefault("cancelled_response_ids", set())
+    completed = session_state.setdefault("completed_response_ids", set())
 
     def _raise_if_cancelled() -> None:
         """Interrompt le tour si le client a annulé cette réponse."""
         if response_id in cancelled:
             raise _TurnCancelled(response_id)
+
+    def _mark_completed() -> None:
+        """Marque la réponse close côté serveur (pour ignorer les
+        ``response.cancel`` du client qui arrivent APRÈS notre
+        ``response.done`` — symptom d'un état client désynchronisé)."""
+        completed.add(response_id)
 
     await _send(websocket, protocol.response_created_event(response_id))
     # Cycle de vie complet requis par OWUI Bridge >= 0.12 : sans ces événements,
@@ -145,6 +152,7 @@ async def run_direct_turn(websocket: Any, session_state: dict,
         # d'émettre et on clôt proprement le cycle de vie (response.done avec
         # status "cancelled" — le client n'affiche alors aucune erreur).
         cancelled.discard(response_id)
+        _mark_completed()
         logger.info(
             "[REALTIME] Tour annulé par le client (response.cancel) — "
             "réponse %s interrompue après %d phrase(s)",
@@ -159,6 +167,17 @@ async def run_direct_turn(websocket: Any, session_state: dict,
         logger.error("[REALTIME] LLM direct échoué: %s", e)
         await _send(websocket, protocol.error_event(
             f"LLM unavailable: {e}", error_type="server_error"))
+        # Cycle de vie OBLIGATOIREMENT clos : response.created a déjà été émis,
+        # et le Bridge OWUI ne relaie PAS les événements ``error`` au client.
+        # Sans response.done terminal, le client OWUI reste bloqué avec
+        # ``activeResponse``/``responseRequested`` posés → son file
+        # ``flush()`` est gelé et AUCUNE réponse ne sera plus demandée aux
+        # tours suivants (bug prod « session sourde après un incident LLM »).
+        # Le statut "failed" affiche un toast d'erreur côté client puis
+        # débloque sa machine à états (src/lib/utils/realtime.ts response.done).
+        _mark_completed()
+        await _send(websocket, protocol.response_done_event(
+            response_id, status="failed"))
         if rt is not None:
             rt.on_turn_complete()
         return
@@ -166,6 +185,10 @@ async def run_direct_turn(websocket: Any, session_state: dict,
         logger.error("[REALTIME] Tour direct échoué: %s", e)
         await _send(websocket, protocol.error_event(
             f"Turn failed: {e}", error_type="server_error"))
+        # Même exigence que StrataLLMError : clore le cycle de vie ouvert.
+        _mark_completed()
+        await _send(websocket, protocol.response_done_event(
+            response_id, status="failed"))
         if rt is not None:
             rt.on_turn_complete()
         return
@@ -190,6 +213,7 @@ async def run_direct_turn(websocket: Any, session_state: dict,
     await _send(websocket, protocol.response_done_event(
         response_id, item_id=item_id,
         transcript=full_text if spoken_text else None))
+    _mark_completed()
 
     # Journal de vérification prod : le client OWUI Bridge ne traite que les
     # noms canoniques response.output_audio.* (cf. constantes protocol.py).

@@ -633,6 +633,16 @@ class TestDirectModeTurn:
         await direct_mode.run_direct_turn(ws, session_state, "Question")
 
         assert "error" in ws.types()
+        # Bug prod « session sourde » : response.created avait déjà été émis —
+        # sans response.done terminal, le client OWUI reste bloqué (activeResponse
+        # / responseRequested jamais libérés → flush() gelé → plus aucune
+        # réponse demandée). Le Bridge OWUI ne relaissant PAS les ``error`` au
+        # client, le cycle de vie DOIT se clore sur response.done status=failed.
+        assert "response.done" in ws.types()
+        done = next(e for e in ws.sent if e["type"] == "response.done")
+        assert done["response"]["status"] == "failed"
+        # La réponse est marquée close côté serveur (cancel post-failed ignoré).
+        assert done["response"]["id"] in session_state["completed_response_ids"]
 
     @pytest.mark.asyncio
     async def test_history_system_prompt_injecté(self, fake_llm, fake_tts,

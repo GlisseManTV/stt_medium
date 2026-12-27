@@ -170,6 +170,13 @@ async def realtime_endpoint(websocket: WebSocket, model: str = None):
         "vad": None,
         "current_item_id": None,
         "pending_audio": b"",  # utérance en attente de transcription (étape 4)
+        # Ids de réponses déjà closes côté serveur (response.done émis) : un
+        # response.cancel du client qui les cible est un symptôme d'état
+        # client désynchronisé — journalisé puis ignoré (jamais "interrompu").
+        "completed_response_ids": set(),
+        # Items d'input dont un tour a déjà été lancé : un response.create du
+        # Bridge OWUI pour le même item ne doit jamais relancer un 2e tour.
+        "answered_input_item_ids": set(),
     }
     websocket.state.realtime = session_state
 
@@ -272,22 +279,46 @@ async def _handle_client_event(websocket: WebSocket, session_state: dict,
         # Le client OWUI annule la réponse en cours (barge-in / interruption).
         # Le tour correspondant doit cesser d'émettre de l'audio : sinon les
         # deltas d'une réponse annulée polluent le lecteur du client et son
-        # jeu d'identifiants « interrupted » (src/lib/utils/realtime.ts:417-418
+        # jeu d'identifiants « interrupted » (src/lib/utils/realtime.ts:431-432
         # côté client : les deltas d'une réponse annulée sont jetés silencieusement).
         response_id = event.payload.get("response_id")
-        if response_id:
+        if not response_id:
+            logger.debug("[REALTIME] response.cancel sans response_id — ignoré")
+        elif response_id in session_state.get("completed_response_ids", set()):
+            # Cancel reçu APRÈS notre response.done : le client était désynchronisé
+            # (état interne figé sur une réponse déjà terminée — typiquement après
+            # un événement d'écho qui a déclenché son stopSpeaking()). On ne marque
+            # RIEN dans cancelled_response_ids : cet id est clos, aucun tour
+            # suivant ne peut être impacté (ids uniques par tour).
+            logger.info(
+                "[REALTIME] response.cancel pour %s — réponse déjà terminée "
+                "(response.done émis), ignoré", response_id,
+            )
+        else:
             session_state.setdefault("cancelled_response_ids", set()).add(response_id)
             logger.info(
                 "[REALTIME] response.cancel reçu (%s) — audio du tour interrompu",
                 response_id,
             )
-        else:
-            logger.debug("[REALTIME] response.cancel sans response_id — ignoré")
 
     elif event_type == protocol.EV_RESPONSE_CREATE:
-        # Mode direct : le tour est lancé automatiquement dès la transcription ;
-        # le response.create du Bridge OWUI n'a pas de handler dédié.
-        logger.debug("[REALTIME] Événement en attente de handler: %s", event_type)
+        # Le Bridge OWUI configure turn_detection.create_response=False et
+        # demande chaque réponse via bridge.respond → response.create
+        # (metadata.input_item_id). Handler dédié : voir _handle_response_create.
+        await _handle_response_create(websocket, session_state, event)
+
+    elif event_type == protocol.EV_CONVERSATION_ITEM_DELETE:
+        # Snapshot de contexte remplacé par le Bridge OWUI (bridge.context) :
+        # les snapshots ne sont pas indexés par id côté serveur, rien à nettoyer.
+        logger.debug("[REALTIME] conversation.item.delete (%s) — ignoré (cycle de vie client)",
+                     event.payload.get("item_id"))
+
+    elif event_type == protocol.EV_CONVERSATION_ITEM_TRUNCATE:
+        # Le client signale la position d'audio réellement jouée (barge-in) :
+        # aucune action — le tour est déjà clos, l'interruption éventuelle est
+        # portée par response.cancel.
+        logger.debug("[REALTIME] conversation.item.truncate (%s) — ignoré",
+                     event.payload.get("item_id"))
 
     else:
         logger.debug("[REALTIME] Événement inconnu ignoré: %s", event_type)
@@ -323,13 +354,38 @@ def _get_vad(session_state: dict):
 
 
 def _drop_echo_frame(session_state: dict, reason: str) -> None:
-    """Ignore une trame micro OWUI (écho) et repousse la fenêtre de muette.
+    """Ignore une trame micro OWUI (écho) et purge VAD + utérance en attente.
 
-    Half-duplex anti-auto-écho : la fenêtre ``echo_mute_until`` est repoussée
-    à CHAQUE trame jetée, donc le backlog de trames bufferisées pendant que le
-    serveur synthèse (TTS/LLM) est jeté en entier au retour à LISTENING. Le VAD
-    et l'utérance en attente sont purgés pour qu'un écho partiel ne déclenche
-    jamais de tour.
+    Half-duplex anti-auto-écho : la fenêtre ``echo_mute_until`` n'est armée
+    que si elle est EXPIRÉE (deadline fixe — jamais repoussée trame par
+    trame : le client OWUI streame une trame toutes les 40 ms, un report à
+    chaque jet garderait le micro muet indéfiniment — bug prod « mute
+    permanente »). L'armement de référence se fait en fin de tour via
+    :func:`_arm_echo_guard`.
+    """
+    now = time.monotonic()
+    if now >= session_state.get("echo_mute_until", 0.0):
+        session_state["echo_mute_until"] = (
+            now + realtime_config.echo_guard_ms / 1000.0
+        )
+    vad = session_state.get("vad")
+    if vad is not None:
+        vad.reset()
+    session_state["pending_audio"] = b""
+    logger.debug("[REALTIME] Trame micro ignorée (%s) — half-duplex anti-écho", reason)
+
+
+def _arm_echo_guard(session_state: dict, reason: str) -> None:
+    """Arme une fenêtre de vidage d'écho FIXE (fin de tour).
+
+    Pendant un tour direct, la boucle de lecture WebSocket est bloquée sur
+    LLM/TTS : les trames micro du client (qui streame en continu) s'accumulent
+    dans le buffer. À leur lecture, l'état est déjà LISTENING et la garde
+    half-duplex par état est inopérante — ce sont pourtant des échos du TTS
+    joué chez l'utilisateur. On pose ici une deadline fixe (``echo_guard_ms``)
+    qui jette l'intégralité du backlog (drainé en quelques millisecondes car
+    les trames jetées ne passent jamais au VAD) sans jamais rendre le micro
+    muet au-delà.
     """
     session_state["echo_mute_until"] = (
         time.monotonic() + realtime_config.echo_guard_ms / 1000.0
@@ -338,7 +394,103 @@ def _drop_echo_frame(session_state: dict, reason: str) -> None:
     if vad is not None:
         vad.reset()
     session_state["pending_audio"] = b""
-    logger.debug("[REALTIME] Trame micro ignorée (%s) — half-duplex anti-écho", reason)
+    logger.info(
+        "[REALTIME] Garde anti-écho armée (%s) — backlog micro en vidage "
+        "pendant %d ms", reason, realtime_config.echo_guard_ms,
+    )
+
+
+async def _dispatch_turn(websocket: WebSocket, session_state: dict,
+                         transcript: str, source: str) -> None:
+    """Lance le tour selon le mode configuré, puis arme la garde anti-écho.
+
+    En mode direct, :func:`~src.realtime.direct_mode.run_direct_turn` bloque
+    la boucle de lecture WebSocket pendant toute la durée LLM+TTS : la garde
+    anti-écho est armée dans un ``finally`` pour que TOUT le backlog de trames
+    accumulé pendant ce blocage soit jeté à sa reprise (bug prod « tour 2+
+    muet » : sans ce jet, l'écho du TTS relançait des tours fantômes et
+    désynchronisait la machine à états du client OWUI — ``stopSpeaking()`` /
+    ``response.cancel`` / lecteur en pause).
+
+    En mode pipeline, ``relay_transcript_to_owui`` retourne immédiatement
+    (le résultat OWUI arrive plus tard via ``conversation.item.create``) :
+    pas d'armement ici — la garde par état (GENERATING/SPEAKING) couvre les
+    trames lues pendant la synthèse du résultat.
+    """
+    if realtime_config.mode == "direct":
+        from . import direct_mode
+
+        try:
+            await direct_mode.run_direct_turn(websocket, session_state, transcript)
+        finally:
+            _arm_echo_guard(session_state, f"fin de tour ({source})")
+    else:
+        rt = _rt(session_state)
+        await tools_relay.relay_transcript_to_owui(websocket, session_state, transcript)
+        if rt is not None:
+            rt.on_tool_call_emitted()
+
+
+async def _handle_response_create(websocket: WebSocket, session_state: dict,
+                                  event: protocol.RealtimeEvent) -> None:
+    """``response.create`` — demande explicite de réponse du client OWUI.
+
+    Contexte protocole (vérifié dans le code Open WebUI) : le Bridge configure
+    ``turn_detection: {type: server_vad, create_response: False}`` et le
+    frontend envoie un ``bridge.respond`` → ``response.create`` (avec
+    ``metadata.input_item_id``) après CHAQUE transcription utilisateur
+    (backend ``open_webui/routers/audio/realtime.py`` ``CallProtocol.command``
+    + frontend ``src/lib/utils/realtime.ts`` ``flush()``).
+
+    Notre VAD serveur lance déjà le tour dès la transcription acceptée ; ce
+    handler couvre donc les cas limites où le tour n'a PAS été lancé pour
+    cet input (sinon le client OWUI reste bloqué : son drapeau
+    ``responseRequested`` n'est libéré que par ``response.created`` /
+    ``response.done``, et son ``flush()`` est gelé tant qu'il est posé —
+    plus aucune réponse ne serait demandée).
+    """
+    rt = _rt(session_state)
+    if rt is not None and rt.state in (RealtimeState.TRANSCRIBING,
+                                       RealtimeState.GENERATING,
+                                       RealtimeState.SPEAKING):
+        # Tour VAD déjà en cours (ou transcription en vol) : sa lifecycle
+        # (response.created → ... → response.done) libérera le client.
+        logger.info("[REALTIME] response.create reçu — tour déjà en cours "
+                    "(état=%s), ignoré", rt.state.value)
+        return
+
+    if realtime_config.mode != "direct":
+        logger.info("[REALTIME] response.create reçu — mode pipeline : le tour "
+                    "VAD/relais est déjà en charge, ignoré")
+        return
+
+    response_cfg = event.payload.get("response") or {}
+    metadata = response_cfg.get("metadata") or {}
+    input_item_id = metadata.get("input_item_id")
+    last_item = session_state.get("last_transcript_item_id")
+    answered = session_state.get("answered_input_item_ids", set())
+    transcript = session_state.get("last_transcript")
+
+    if not transcript or not last_item or last_item in answered:
+        # Cas nominal : notre VAD a déjà traité cet input (tour lancé ou en
+        # cours). Le response.create du Bridge est redondant — on ne relance
+        # JAMAIS un second tour pour le même item.
+        logger.info(
+            "[REALTIME] response.create reçu (input_item_id=%s, dernier_item=%s, "
+            "déjà_répondu=%s) — aucune transcription en attente, ignoré",
+            input_item_id, last_item,
+            bool(last_item and last_item in answered),
+        )
+        return
+
+    # Cas limite : le client a la transcription (notre événement terminal
+    # l'induisait) mais aucun tour n'a été lancé — on honore la demande.
+    logger.info("[REALTIME] response.create reçu — génération pour l'input "
+                "en attente (%s)", last_item)
+    answered.add(last_item)
+    if rt is not None:
+        rt.on_response_requested()
+    await _dispatch_turn(websocket, session_state, transcript, "response.create")
 
 
 def _is_echo_frame_muted(session_state: dict, rt) -> bool:
@@ -515,6 +667,20 @@ async def _transcribe_pending_audio(websocket: WebSocket, session_state: dict) -
         )
     except Exception as e:
         logger.error("[REALTIME] Échec de transcription: %s", e)
+        rt_fail = _rt(session_state)
+        if rt_fail is not None:
+            rt_fail.on_transcript_failed()
+        # Événement terminal OBLIGATOIRE : le Bridge OWUI ne relaie PAS les
+        # événements ``error`` au client (il ne transmet que response.*,
+        # conversation.item.* et input_audio_buffer.* — backend
+        # open_webui/routers/audio/realtime.py ``provider_events``). Sans
+        # événement terminal de transcription, un segment VAD ouvert par
+        # ``speech_started`` laisse le client OWUI bloqué : ``receivingSpeech``
+        # jamais libéré + lecteur audio en pause → AUCUN audio aux tours
+        # suivants (le texte circule encore via les transcript deltas).
+        await _send_event(
+            websocket, protocol.transcription_completed_event(item_id, "")
+        )
         await _send_event(
             websocket,
             protocol.error_event(f"Transcription failed: {e}", error_type="server_error"),
@@ -566,6 +732,7 @@ async def _transcribe_pending_audio(websocket: WebSocket, session_state: dict) -
         return
 
     session_state["last_transcript"] = transcript
+    session_state["last_transcript_item_id"] = item_id
     session_state["turn_count"] = session_state.get("turn_count", 0) + 1
     logger.info("[REALTIME] Transcript (tour %d): '%.80s'",
                 session_state["turn_count"], transcript)
@@ -579,19 +746,21 @@ async def _transcribe_pending_audio(websocket: WebSocket, session_state: dict) -
     if rt is not None:
         rt.on_transcript(transcript)
 
+    # Cet input est pris en charge par un tour : un ``response.create`` du
+    # Bridge OWUI pour le même item (metadata.input_item_id) ne devra PAS
+    # relancer un second tour (déjà_répondu).
+    session_state.setdefault("answered_input_item_ids", set()).add(item_id)
+
     # Orchestration selon le mode (FIGÉ au démarrage) :
     # - "direct" (V2) : appel LLM Strata direct, streaming phrase par phrase,
     #   outils exécutés côté serveur (OWUI hors de la boucle LLM) ;
     # - "pipeline" (V1) : ack TTS « je regarde » puis tool call
     #   generate_chat_completion vers OWUI (chat + outils + RAG délégués).
-    if realtime_config.mode == "direct":
-        from . import direct_mode
-
-        await direct_mode.run_direct_turn(websocket, session_state, transcript)
-    else:
-        await tools_relay.relay_transcript_to_owui(websocket, session_state, transcript)
-        if rt is not None:
-            rt.on_tool_call_emitted()
+    # En mode direct, _dispatch_turn arme la garde anti-écho en finally :
+    # le backlog de trames micro accumulé pendant le blocage LLM/TTS est
+    # l'écho du TTS joué chez l'utilisateur et doit être jeté (bug prod
+    # « tour 2+ muet »).
+    await _dispatch_turn(websocket, session_state, transcript, "VAD")
 
 
 async def _handle_conversation_item_create(websocket: WebSocket, session_state: dict,

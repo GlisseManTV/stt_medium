@@ -47,7 +47,11 @@ class RealtimeState(str, Enum):
 # Transitions autorisées (les autres sont refusées et journalisées).
 _ALLOWED_TRANSITIONS: Dict[RealtimeState, List[RealtimeState]] = {
     RealtimeState.IDLE: [RealtimeState.LISTENING],
-    RealtimeState.LISTENING: [RealtimeState.CAPTURING, RealtimeState.IDLE],
+    # GENERATING aussi depuis LISTENING : un response.create explicite du
+    # client OWUI peut lancer un tour sans utérance VAD venant d'être clôturée
+    # (voir RealtimeSession.on_response_requested).
+    RealtimeState.LISTENING: [RealtimeState.CAPTURING, RealtimeState.GENERATING,
+                              RealtimeState.IDLE],
     RealtimeState.CAPTURING: [
         RealtimeState.TRANSCRIBING,
         RealtimeState.LISTENING,  # clear / annulation
@@ -197,6 +201,22 @@ class RealtimeSession:
         self._transition(RealtimeState.GENERATING)
         logger.info("[REALTIME] Tour %d — transcript: '%.60s'", self.turn_count, transcript)
 
+    def on_response_requested(self) -> None:
+        """``response.create`` explicite du client sans tour VAD en cours.
+
+        Cas limite couvert par :func:`src.realtime.routes._handle_response_create`
+        — le client OWUI a la transcription (notre événement terminal la lui
+        donnait) mais aucun tour n'a été lancé. LISTENING → GENERATING sans
+        incrémentation de compteur (le tour VAD, lui, a déjà été compté ou
+        n'a pas eu lieu — on ne compte que les transcripts acceptés).
+        """
+        self._current_turn = TurnTelemetry()
+        self._current_turn.mark("t_speech_end")
+        self.telemetry.append(self._current_turn)
+        self._transition(RealtimeState.GENERATING)
+        self._schedule_timeout()
+        logger.info("[REALTIME] Tour lancé par response.create explicite du client")
+
     def on_transcript_rejected(self) -> None:
         """Whisper : transcript rejeté (probabilité de langue faible — écho).
 
@@ -216,6 +236,22 @@ class RealtimeSession:
         OWUI — sans lui, le lecteur audio du client reste bloqué (bug prod).
         """
         logger.info("[REALTIME] Transcript vide — retour à l'écoute")
+        self._transition(RealtimeState.LISTENING)
+        self._schedule_timeout()
+
+    def on_transcript_failed(self) -> None:
+        """Échec de la transcription (Whisper indisponible/erreur) — TRANSCRIBING → LISTENING.
+
+        Comme pour le transcript vide, les routes émettent un événement
+        terminal de transcript VIDE : le Bridge OWUI ne relaie PAS les
+        événements ``error`` au client (il ne transmet que ``response.*``,
+        ``conversation.item.*`` et ``input_audio_buffer.*`` — backend
+        ``open_webui/routers/audio/realtime.py`` ``provider_events``). Sans
+        événement terminal, un ``speech_started`` ouvert laisse le client
+        OWUI bloqué (``receivingSpeech`` non libéré + lecteur en pause →
+        plus jamais d'audio aux tours suivants).
+        """
+        logger.info("[REALTIME] Échec de transcription — retour à l'écoute")
         self._transition(RealtimeState.LISTENING)
         self._schedule_timeout()
 

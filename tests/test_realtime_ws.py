@@ -499,8 +499,13 @@ class TestRealtimeMultiTurnDirectMode:
                 for chunk in scenario:
                     yield chunk
 
+        # echo_guard_ms=0 : ce test vise le CYCLE DE VIE multi-tours (ids
+        # uniques, événements terminaux), pas le gating anti-écho — les
+        # appends scriptés partent à la suite dans la même milliseconde, là
+        # où la fenêtre de vidage post-tour (1 s en prod) les jetterait tous.
+        # Le garde anti-écho est testé séparément (test_realtime_echo_guard).
         cfg = RealtimeConfig(mode="direct", split_min_chars=5,
-                             protocol_debug=True)
+                             protocol_debug=True, echo_guard_ms=0)
         monkeypatch.setattr(routes_module, "realtime_config", cfg)
         monkeypatch.setattr(direct_mode, "realtime_config", cfg)
         monkeypatch.setattr(routes_module, "SileroRealtimeVAD",

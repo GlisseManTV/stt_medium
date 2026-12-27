@@ -429,7 +429,16 @@ class TestTranscriptionWsIntegration:
                 assert completed["transcript"] == "bonjour ça va"
 
     def test_transcription_error_emits_error_event(self, ws_app, fake_vad, ws_api_key, monkeypatch):
-        """Une erreur de transcription émet un événement ``error`` (WS survit)."""
+        """Une erreur de transcription émet un terminal VIDE puis ``error``.
+
+        Le Bridge OWUI ne relaie PAS les événements ``error`` au client
+        (il ne transmet que response.*, conversation.item.* et
+        input_audio_buffer.*). L'événement terminal
+        ``conversation.item.input_audio_transcription.completed`` (transcript
+        vide) est donc OBLIGATOIRE après un speech_started : sans lui, le
+        client OWUI reste bloqué (receivingSpeech non libéré + lecteur en
+        pause) et plus jamais d'audio aux tours suivants (bug prod).
+        """
         async def failing_transcribe(pcm24, model_manager, language=None):
             raise RuntimeError("whisper KO")
 
@@ -450,6 +459,13 @@ class TestTranscriptionWsIntegration:
                 stopped = json.loads(ws.receive_text())
                 assert stopped["type"] == "input_audio_buffer.speech_stopped"
 
+                # Terminal de transcription vide (débloque le client OWUI)...
+                terminal = json.loads(ws.receive_text())
+                assert terminal["type"] == \
+                    "conversation.item.input_audio_transcription.completed"
+                assert terminal["transcript"] == ""
+
+                # ...puis l'événement error (journal serveur uniquement).
                 error = json.loads(ws.receive_text())
                 assert error["type"] == "error"
                 assert "Transcription failed" in error["error"]["message"]
