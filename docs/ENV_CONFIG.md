@@ -110,7 +110,7 @@ Faux serveur WS autonome qui journalise le trafic réel d'OWUI (noms d'événeme
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MODEL_SIZE` | `large-v3` | Whisper model size. |
+| `MODEL_SIZE` | `large-v3-turbo` | Whisper model size. Shared by batch transcription and realtime `/v1/realtime`. Default switched to `large-v3-turbo`: French WER is nearly equivalent to `large-v3` while latency is significantly reduced (decoder with fewer layers). Set `MODEL_SIZE=large-v3` to restore the previous model. |
 | `DEVICE` | `cuda` | Execution device (`cuda` or `cpu`). |
 | `COMPUTE_TYPE` | `float16` | GPU compute type (`float16`, `int8`, `int8_float16`). |
 | `OUTPUT_DIR` | `/rootPath/STT_Output` | Output directory for transcriptions. |
@@ -168,7 +168,7 @@ docker compose up --build -d
 ```bash
 docker run -d \
   --gpus all \
-  -e MODEL_SIZE=large-v3 \
+  -e MODEL_SIZE=large-v3-turbo \
   -e DEVICE=cuda \
   -e COMPUTE_TYPE=int8_float16 \
   -e CHUNK_DURATION=300 \
