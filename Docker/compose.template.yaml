@@ -50,7 +50,17 @@ services:
 
       # === Realtime Voice (WS /v1/realtime) ===
       - REALTIME_ENABLED=true              # Active le endpoint WebSocket /v1/realtime (OpenAI Realtime compatible, pour Open WebUI)
-      - REALTIME_MODE=pipeline             # pipeline = V1 (délégation OWUI) | direct = V2 (LLM Strata direct). FIGÉ au démarrage.
+      # --- Bascule pipeline (V1) ↔ direct (V2) ---
+      # REALTIME_MODE=pipeline : V1 — relais tool call generate_chat_completion
+      #   vers OWUI (mémoire, tools custom et prompt système OWUI ; relay
+      #   supplémentaire = latence un peu plus élevée). AUCUNE variable OWUI
+      #   côté serveur : c'est OWUI qui se connecte en WebSocket au serveur
+      #   (auth = API_KEY du .env), le relay n'a pas d'URL à configurer.
+      # REALTIME_MODE=direct : V2 — appel LLM Strata direct (latence minimale,
+      #   web_search SearxNG côté serveur, pas de mémoire OWUI). Décommenter
+      #   le bloc « Realtime V2 » ci-dessous.
+      #   cf. docs/ENV_CONFIG.md « Basculer entre mode pipeline et direct ».
+      - REALTIME_MODE=pipeline             # FIGÉ au démarrage : changer = redémarrer le container.
       - REALTIME_VAD_SILENCE_MS=600        # Silence consécutif (ms) constaté par le VAD Silero pour clôturer un tour de parole
       - REALTIME_VAD_THRESHOLD=0.5         # Sensibilité du VAD Silero (probabilité de parole, 0–1)
       - REALTIME_TTS_VOICE=fr_fr_denise    # Voix XTTS utilisée pour la parole (WAV dans voices/ ou TTS_SPEAKER_DIR)

@@ -105,6 +105,26 @@ Le Whisper sous-jacent est **partagé** avec le mode `pipeline` et la transcript
 
 **Ce qui est perdu vs mode `pipeline`** : RAG base de connaissances OWUI, sélection d'outils à l'interface, prompt/modèle OWUI (le prompt vocal est `REALTIME_LLM_SYSTEM_PROMPT`). En contrepartie : latence minimale et contexte maîtrisé.
 
+### Basculer entre mode pipeline (OWUI) et direct (Strata)
+
+Le mode est choisi par la variable `REALTIME_MODE` et **figé au démarrage** : toute bascule exige un redémarrage du container.
+
+| Aspect | `pipeline` (V1) | `direct` (V2) |
+|---|---|---|
+| Orchestration | Relay tool call `generate_chat_completion` vers OWUI | Appel LLM Strata direct (SSE) |
+| Mémoire / connaissances | Mémoire, RAG et tools custom OWUI | Pas de mémoire OWUI |
+| Prompt système | Celui d'OWUI (modèle/prompt sélectionnés dans l'interface) | `REALTIME_LLM_SYSTEM_PROMPT` (prompt vocal intégré) |
+| Recherche web | Outils OWUI (selon la configuration du chat) | `web_search` serveur (`REALTIME_WEB_SEARCH_API=searxng`…) |
+| Latence | Relay supplémentaire (OWUI dans la boucle LLM) | Latence minimale |
+| Variables requises | **Aucune variable OWUI côté serveur** — c'est OWUI qui se connecte en WebSocket à ce serveur (auth = `API_KEY` du `.env`) | `REALTIME_LLM_URL`, `REALTIME_LLM_API_KEY`, `REALTIME_LLM_MODEL` (+ outils : `REALTIME_TOOLS_ENABLED`, `REALTIME_WEB_SEARCH_*`) |
+
+Procédure de bascule (compose + Dockge) :
+
+1. Modifier `REALTIME_MODE` dans la section `environment:` du compose (`pipeline` ↔ `direct`).
+2. Mode `direct` : décommenter le bloc « Realtime V2 » (URL/modèle Strata, SearxNG). Mode `pipeline` : ce bloc peut rester commenté — il est ignoré.
+3. Redémarrer le service (Dockge → Restart, ou `docker compose up -d`). Le mode est relu au démarrage, jamais en cours de session.
+4. Côté OWUI : rien à changer — la même connexion WebSocket `/v1/realtime?model=stt-realtime` sert aux deux modes.
+
 ### Comportement pendant une session
 
 - Le `ModelManager` prend un **verrou realtime** (`acquire_realtime_session`) : le timer de swap automatique et l'éviction OOM sont suspendus, `GET /status` expose `realtime_active: true`.

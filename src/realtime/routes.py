@@ -413,9 +413,12 @@ async def _dispatch_turn(websocket: WebSocket, session_state: dict,
     ``response.cancel`` / lecteur en pause).
 
     En mode pipeline, ``relay_transcript_to_owui`` retourne immédiatement
-    (le résultat OWUI arrive plus tard via ``conversation.item.create``) :
-    pas d'armement ici — la garde par état (GENERATING/SPEAKING) couvre les
-    trames lues pendant la synthèse du résultat.
+    (le résultat OWUI arrive plus tard via ``conversation.item.create``).
+    La garde anti-écho est ARMÉE ici : la synthèse du résultat OWUI
+    (``speak_text_over_ws`` dans ``_handle_conversation_item_create``) peut
+    bloquer la boucle de lecture pendant plusieurs secondes ; les trames
+    micro accumulées pendant ce blocage sont l'écho du TTS joué chez
+    l'utilisateur et doivent être jetées (fenêtre fixe ``echo_guard_ms``).
     """
     if realtime_config.mode == "direct":
         from . import direct_mode
@@ -427,6 +430,7 @@ async def _dispatch_turn(websocket: WebSocket, session_state: dict,
     else:
         rt = _rt(session_state)
         await tools_relay.relay_transcript_to_owui(websocket, session_state, transcript)
+        _arm_echo_guard(session_state, f"fin de relais ({source})")
         if rt is not None:
             rt.on_tool_call_emitted()
 
@@ -847,6 +851,9 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
             language=realtime_config.tts_language,
         )
     except Exception as e:
+        # Marquer la réponse comme terminée côté serveur (même en cas d'échec).
+        completed = session_state.setdefault("completed_response_ids", set())
+        completed.add(response_id)
         if _is_disconnect_error(e):
             # Client parti pendant la synthèse : fin normale, pas une erreur.
             logger.debug("[REALTIME] Client déconnecté pendant la synthèse: %s", e)
@@ -856,13 +863,35 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
                 websocket,
                 protocol.error_event(f"TTS failed: {e}", error_type="server_error"),
             )
+            # Cycle de vie OBLIGATOIREMENT clos (le Bridge ne relaie pas error) :
+            # response.done status=failed débloque la machine à états du client.
+            await _send_event(websocket, protocol.response_done_event(
+                response_id, status="failed"))
         if rt is not None:
             # Échec de synthèse : retour à l'écoute (la session continue).
             rt.on_turn_complete()
         return
 
+    # Marquer la réponse comme terminée côté serveur : un response.cancel du
+    # client qui arrive APRÈS notre response.done est un symptôme d'état client
+    # désynchronisé — journalisé puis ignoré (jamais « interrompu »).
+    completed = session_state.setdefault("completed_response_ids", set())
+    completed.add(response_id)
+
     if spoken:
+        await _send_event(websocket, protocol.response_done_event(
+            response_id, item_id=item_id, transcript=text.strip()))
+    else:
+        # Synthèse vide (texte sans phrase exploitable) : clore quand même le
+        # cycle de vie — sans response.done terminal le client OWUI peut rester
+        # bloqué (responseRequested jamais libéré → session sourde).
         await _send_event(websocket, protocol.response_done_event(response_id))
+
     # File TTS vidée : SPEAKING → LISTENING + journalisation télémétrie du tour.
     if rt is not None:
         rt.on_turn_complete()
+
+    # Garde anti-écho : la synthèse du résultat OWUI a pu bloquer la boucle de
+    # lecture — les trames micro accumulées sont l'écho du TTS joué chez
+    # l'utilisateur et doivent être jetées (fenêtre fixe, jamais repoussée).
+    _arm_echo_guard(session_state, "fin de synthèse résultat OWUI")
