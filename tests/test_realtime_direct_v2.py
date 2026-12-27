@@ -1,0 +1,596 @@
+"""Tests du mode direct V2 (src/realtime/ : splitter, context, llm_client,
+tools, direct_mode).
+
+Couvre :
+- SentenceSplitter : découpage incrémental, min/max chars, abréviations,
+  décimaux, flush final ;
+- BoundedHistory : budget de tokens FIGÉ (contrainte Strata), fenêtre
+  glissante, préservation du system prompt ;
+- StrataLLMClient : signature de requête constante, parsing SSE (content,
+  filtrage reasoning, accumulation tool_calls, done) ;
+- tools.execute_tool : web_search (provider mocké), timeout, troncature,
+  outil inconnu ;
+- direct_mode.run_direct_turn : tour bout-en-bout avec LLM et TTS mockés,
+  aller-retour tool call (flush « je regarde » + réinjection + relance).
+"""
+
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from src.realtime import protocol
+from src.realtime.config import RealtimeConfig
+from src.realtime.context import BoundedHistory, estimate_tokens, message_tokens
+from src.realtime.llm_client import LLMChunk, StrataLLMClient, StrataLLMError
+from src.realtime.splitter import SentenceSplitter
+
+
+# ---------------------------------------------------------------------------
+# Aides
+# ---------------------------------------------------------------------------
+
+def _make_config(**overrides) -> RealtimeConfig:
+    """RealtimeConfig de test (tous les champs sont des kwargs)."""
+    defaults = dict(
+        enabled=True,
+        mode="direct",
+        llm_url="http://strata.test/v1",
+        llm_api_key="sk-test",
+        llm_model="qwen4",
+        llm_max_tokens=512,
+        llm_temperature=0.7,
+        history_max_tokens=2000,
+        tools_enabled=False,
+        split_min_chars=60,
+        split_max_chars=240,
+        tool_timeout_s=5,
+        tool_max_result_chars=2000,
+    )
+    defaults.update(overrides)
+    return RealtimeConfig(**defaults)
+
+
+class FakeWebSocket:
+    """Faux WebSocket capturant les événements envoyés."""
+
+    def __init__(self, model_manager=None):
+        self.sent = []
+        self.app = SimpleNamespace(
+            state=SimpleNamespace(model_manager=model_manager or MagicMock())
+        )
+
+    async def send_text(self, text):
+        self.sent.append(json.loads(text))
+
+    def types(self):
+        return [event["type"] for event in self.sent]
+
+
+# ---------------------------------------------------------------------------
+# SentenceSplitter
+# ---------------------------------------------------------------------------
+
+class TestSentenceSplitter:
+
+    def test_coupe_sur_ponctuation_apres_min_chars(self):
+        splitter = SentenceSplitter(min_chars=10, max_chars=240)
+        assert splitter.feed("Bonjour ça va") == []
+        sentences = splitter.feed(" bien et toi ? Merci de demander.")
+        # La 1re phrase coupe au "?" (au-delà de min_chars=10).
+        assert any(s.startswith("Bonjour ça va bien et toi ?") for s in sentences)
+
+    def test_pas_de_coupe_avant_min_chars(self):
+        splitter = SentenceSplitter(min_chars=60, max_chars=240)
+        assert splitter.feed("Oui. Non. Peut-être.") == []
+        # Tout part au flush (3 phrases courtes).
+        assert len(splitter.flush()) == 3
+
+    def test_flush_final_emet_le_reste(self):
+        splitter = SentenceSplitter(min_chars=60)
+        splitter.feed("Dernière phrase sans point")
+        assert splitter.flush() == ["Dernière phrase sans point"]
+        assert splitter.flush() == []
+
+    def test_abreviations_non_coupees(self):
+        splitter = SentenceSplitter(min_chars=5, max_chars=240)
+        sentences = splitter.feed("etc. et M. Truc etc. la suite est ici.")
+        # "etc. " et "M. " ne doivent pas couper : une seule phrase émise.
+        assert len(sentences) == 1
+        assert sentences[0].startswith("etc. et M. Truc")
+
+    def test_decimal_non_coupe(self):
+        splitter = SentenceSplitter(min_chars=5, max_chars=240)
+        sentences = splitter.feed("La valeur est 1.5 environ, pas une fin.")
+        assert not any(s.rstrip().endswith("1") for s in sentences)
+
+    def test_plafond_max_chars_coupe_aux_espaces(self):
+        splitter = SentenceSplitter(min_chars=10, max_chars=50)
+        long_text = "mot " * 40  # 200 caractères sans ponctuation
+        sentences = splitter.feed(long_text)
+        assert sentences, "le plafond doit découper"
+        assert all(len(s) <= 50 for s in sentences)
+        # Le reste stay dans le buffer (une seule coupe par feed).
+        assert splitter.pending
+
+    def test_reset_vid_le_buffer(self):
+        splitter = SentenceSplitter(min_chars=60)
+        splitter.feed("text en attente")
+        splitter.reset()
+        assert splitter.pending == ""
+        assert splitter.flush() == []
+
+
+# ---------------------------------------------------------------------------
+# BoundedHistory (contrainte Strata)
+# ---------------------------------------------------------------------------
+
+class TestBoundedHistory:
+
+    def test_budget_jamais_depassé(self):
+        history = BoundedHistory(max_tokens=200)
+        history.add_system("Tu es un assistant vocal.")
+        for i in range(50):
+            history.add_user(f"Message numéro {i} " + "x" * 100)
+            history.add_assistant("Réponse " + "y" * 100)
+        messages = history.build()
+        total = sum(message_tokens(m) for m in messages)
+        assert total <= 200
+
+    def test_system_prompt_toujours_présent(self):
+        history = BoundedHistory(max_tokens=100)
+        history.add_system("System prompt.")
+        for i in range(30):
+            history.add_user("x" * 200)
+        messages = history.build()
+        assert messages[0]["role"] == "system"
+
+    def test_fenêtre_glissante_garde_les_récents(self):
+        history = BoundedHistory(max_tokens=300)
+        history.add_system("S")
+        history.add_user("premier message ancien")
+        history.add_user("dernier message récent")
+        messages = history.build()
+        contents = [m.get("content", "") for m in messages]
+        # Le message récent est conservé ; l'ancien peut sauter si budget serré.
+        assert any("récent" in c for c in contents)
+
+    def test_tool_result_inclus(self):
+        history = BoundedHistory(max_tokens=500)
+        history.add_system("S")
+        history.add_user("Q")
+        history.add_assistant("", tool_calls=[{
+            "id": "call_1", "type": "function",
+            "function": {"name": "web_search", "arguments": "{}"},
+        }])
+        history.add_tool_result("call_1", "Résultat de recherche.")
+        messages = history.build()
+        roles = [m["role"] for m in messages]
+        assert roles == ["system", "user", "assistant", "tool"]
+
+    def test_estimate_tokens(self):
+        assert estimate_tokens("") == 0
+        assert estimate_tokens("abcd") == 1
+        assert estimate_tokens("x" * 400) == 100
+
+
+# ---------------------------------------------------------------------------
+# StrataLLMClient
+# ---------------------------------------------------------------------------
+
+class _FakeStreamResponse:
+    """Réponse httpx factice : status 200 + lignes SSE."""
+
+    def __init__(self, lines, status_code=200):
+        self._lines = lines
+        self.status_code = status_code
+
+    async def aiter_lines(self):
+        for line in self._lines:
+            yield line
+
+    async def aread(self):
+        return b""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class _FakeHTTP:
+    def __init__(self, lines, status_code=200):
+        self._lines = lines
+        self._status = status_code
+        self.requests = []
+
+    def stream(self, method, url, **kwargs):
+        self.requests.append((method, url, kwargs))
+        return _FakeStreamResponse(self._lines, self._status)
+
+
+def _sse(content=None, reasoning=None, tool_call=None, finish=None):
+    """Construit une ligne SSE OpenAI factice."""
+    delta = {}
+    if content is not None:
+        delta["content"] = content
+    if reasoning is not None:
+        delta["reasoning_content"] = reasoning
+    if tool_call is not None:
+        delta["tool_calls"] = [tool_call]
+    choice = {"delta": delta}
+    if finish is not None:
+        choice["finish_reason"] = finish
+    return "data: " + json.dumps({"choices": [choice]})
+
+
+class TestStrataLLMClient:
+
+    @pytest.mark.asyncio
+    async def test_signature_requête_constante(self):
+        """max_tokens/temperature figés ; tools absent si disabled."""
+        config = _make_config(tools_enabled=False)
+        client = StrataLLMClient(config)
+        body1 = client.build_request_body([{"role": "user", "content": "a"}])
+        body2 = client.build_request_body([{"role": "user", "content": "b"}])
+        assert body1["max_tokens"] == body2["max_tokens"] == 512
+        assert body1["temperature"] == body2["temperature"] == 0.7
+        assert "tools" not in body1
+        assert body1["stream"] is True
+
+    @pytest.mark.asyncio
+    async def test_tools_présents_si_activés(self, monkeypatch):
+        # get_tool_definitions lit le singleton tools.realtime_config.
+        from src.realtime import tools
+        monkeypatch.setattr(tools.realtime_config, "tools_enabled", True)
+        config = _make_config(tools_enabled=True)
+        client = StrataLLMClient(config)
+        body = client.build_request_body([])
+        assert body["tools"][0]["function"]["name"] == "web_search"
+        assert body["tool_choice"] == "auto"
+
+    @pytest.mark.asyncio
+    async def test_extra_body_fusé(self):
+        config = _make_config(llm_extra_body={
+            "chat_template_kwargs": {"enable_thinking": False}})
+        client = StrataLLMClient(config)
+        body = client.build_request_body([])
+        assert body["chat_template_kwargs"] == {"enable_thinking": False}
+
+    @pytest.mark.asyncio
+    async def test_parsing_sse_content_et_reasoning_filtré(self):
+        lines = [
+            _sse(reasoning="Je réfléchis..."),
+            _sse(content="Bonjour "),
+            _sse(content="le monde !"),
+            "data: [DONE]",
+        ]
+        client = StrataLLMClient(_make_config(), http_client=_FakeHTTP(lines))
+        chunks = [c async for c in client.stream_chat([{"role": "user", "content": "hi"}])]
+        texts = "".join(c.text for c in chunks if c.kind == "content")
+        assert texts == "Bonjour le monde !"
+        # Aucun chunk reasoning émis.
+        assert all(c.kind != "reasoning" for c in chunks)
+        assert chunks[-1].kind == "done"
+
+    @pytest.mark.asyncio
+    async def test_parsing_sse_tool_calls_accumulation(self):
+        lines = [
+            _sse(tool_call={"index": 0, "id": "call_1",
+                            "function": {"name": "web_search", "arguments": ""}}),
+            _sse(tool_call={"index": 0, "function": {"arguments": '{"que'}}),
+            _sse(tool_call={"index": 0, "function": {"arguments": 'ry":"météo"}'}}),
+            _sse(finish="tool_calls"),
+        ]
+        client = StrataLLMClient(_make_config(tools_enabled=True),
+                                 http_client=_FakeHTTP(lines))
+        chunks = [c async for c in client.stream_chat([])]
+        done = chunks[-1]
+        assert done.kind == "done"
+        assert done.finish_reason == "tool_calls"
+        tc = done.tool_calls[0]
+        assert tc.id == "call_1"
+        assert tc.name == "web_search"
+        assert json.loads(tc.arguments) == {"query": "météo"}
+
+    @pytest.mark.asyncio
+    async def test_erreur_http(self):
+        client = StrataLLMClient(_make_config(),
+                                 http_client=_FakeHTTP([], status_code=500))
+        with pytest.raises(StrataLLMError):
+            [c async for c in client.stream_chat([])]
+
+    @pytest.mark.asyncio
+    async def test_url_manquante(self):
+        config = _make_config(llm_url="")
+        client = StrataLLMClient(config)
+        with pytest.raises(StrataLLMError):
+            [c async for c in client.stream_chat([])]
+
+
+# ---------------------------------------------------------------------------
+# tools.execute_tool
+# ---------------------------------------------------------------------------
+
+class TestTools:
+
+    @pytest.mark.asyncio
+    async def test_web_search_provider_mocké(self, monkeypatch):
+        from src.realtime import tools
+
+        async def fake_search(query):
+            return "1. Résultat Un\n   https://a.test\n   Contenu A"
+
+        monkeypatch.setattr(tools, "_web_search", fake_search)
+        result = await tools.execute_tool("web_search", '{"query": "météo"}')
+        assert "Résultat Un" in result
+
+    @pytest.mark.asyncio
+    async def test_query_manquante(self):
+        from src.realtime import tools
+        result = await tools.execute_tool("web_search", "{}")
+        assert "Erreur" in result
+
+    @pytest.mark.asyncio
+    async def test_timeout_retourne_erreur(self, monkeypatch):
+        from src.realtime import tools
+
+        async def slow_search(query):
+            await asyncio.sleep(10)
+            return "jamais"
+
+        monkeypatch.setattr(tools, "_web_search", slow_search)
+        monkeypatch.setattr(tools.realtime_config, "tool_timeout_s", 0.1)
+        result = await tools.execute_tool("web_search", '{"query": "x"}')
+        assert "expiré" in result
+
+    @pytest.mark.asyncio
+    async def test_troncature_résultat(self, monkeypatch):
+        from src.realtime import tools
+
+        async def big_search(query):
+            return "z" * 5000
+
+        monkeypatch.setattr(tools, "_web_search", big_search)
+        monkeypatch.setattr(tools.realtime_config, "tool_max_result_chars", 100)
+        result = await tools.execute_tool("web_search", '{"query": "x"}')
+        assert len(result) <= 120
+        assert result.endswith("[...tronqué]")
+
+    @pytest.mark.asyncio
+    async def test_outil_inconnu(self):
+        from src.realtime import tools
+        with pytest.raises(tools.ToolError):
+            await tools.execute_tool("outil_inexistant", "{}")
+
+    def test_definitions_figées(self, monkeypatch):
+        from src.realtime import tools
+        monkeypatch.setattr(tools.realtime_config, "tools_enabled", False)
+        assert tools.get_tool_definitions() == []
+        monkeypatch.setattr(tools.realtime_config, "tools_enabled", True)
+        defs = tools.get_tool_definitions()
+        assert defs[0]["function"]["name"] == "web_search"
+
+
+# ---------------------------------------------------------------------------
+# direct_mode.run_direct_turn (bout-en-bout mocké)
+# ---------------------------------------------------------------------------
+
+class _FakeLLMClient:
+    """Remplace StrataLLMClient : streame des scénarios prédéfinis."""
+
+    scenarios = []
+
+    def __init__(self, config):
+        self.calls = []
+
+    async def stream_chat(self, messages):
+        self.calls.append(messages)
+        scenario = self.scenarios.pop(0) if self.scenarios else []
+        for chunk in scenario:
+            yield chunk
+
+
+def _content_chunk(text):
+    return LLMChunk(kind="content", text=text)
+
+
+def _done_chunk(finish="stop"):
+    return LLMChunk(kind="done", finish_reason=finish)
+
+
+@pytest.fixture
+def fake_llm(monkeypatch):
+    """Installe _FakeLLMClient à la place de StrataLLMClient dans direct_mode.
+
+    La liste de scénarios est partagée par référence (closure) : le test
+    remplit ``fake_llm.scenarios`` AVANT l'appel, le factory la consomme.
+    """
+    from src.realtime import direct_mode
+
+    scenarios: list = []
+    instances = []
+
+    class _ScopedFakeLLM(_FakeLLMClient):
+        async def stream_chat(self, messages):
+            self.calls.append(messages)
+            scenario = scenarios.pop(0) if scenarios else []
+            for chunk in scenario:
+                yield chunk
+
+    def factory(config):
+        client = _ScopedFakeLLM(config)
+        instances.append(client)
+        return client
+
+    monkeypatch.setattr(direct_mode, "StrataLLMClient", factory)
+    return SimpleNamespace(scenarios=scenarios, instances=instances)
+
+
+@pytest.fixture
+def fake_tts(monkeypatch):
+    """Mock la synthèse XTTS : PCM factice (100 ms de silence 24 kHz)."""
+    from src.realtime import direct_mode
+
+    pcm = b"\x00\x00" * 2400  # 100 ms @ 24 kHz mono 16 bits
+    calls = []
+
+    async def fake_synthesize(text, model_manager, voice=None, language="fr",
+                              speed=1.0):
+        calls.append(text)
+        return pcm
+
+    monkeypatch.setattr(direct_mode, "synthesize_text_pcm16", fake_synthesize)
+    return calls
+
+
+@pytest.fixture
+def direct_config(monkeypatch):
+    """Force la config singleton du module direct_mode en mode direct."""
+    from src.realtime import config as config_module
+
+    cfg = _make_config()
+    monkeypatch.setattr(config_module, "realtime_config", cfg)
+    # direct_mode et tools importent le singleton : on le remplace aussi chez EUX.
+    from src.realtime import direct_mode, tools
+    monkeypatch.setattr(direct_mode, "realtime_config", cfg)
+    monkeypatch.setattr(tools, "realtime_config", cfg)
+    return cfg
+
+
+class TestDirectModeTurn:
+
+    @pytest.mark.asyncio
+    async def test_tour_simple_streamé(self, fake_llm, fake_tts, direct_config):
+        from src.realtime import direct_mode
+
+        # Réponse en 2 phrases (min_chars=10 pour tester le streaming).
+        direct_config.split_min_chars = 10
+        fake_llm.scenarios[:] = [[
+            _content_chunk("Bonjour, comment ça va ? "),
+            _content_chunk("Tout bien ici, merci !"),
+            _done_chunk(),
+        ]]
+
+        ws = FakeWebSocket()
+        session_state = {}
+        await direct_mode.run_direct_turn(ws, session_state, "Salut ça va ?")
+
+        types = ws.types()
+        assert "response.created" in types
+        assert "response.audio_transcript.delta" in types
+        assert "response.audio.delta" in types
+        assert types[-1] == "response.done"
+
+        # Les 2 phrases ont été synthétisées (TTS mocké).
+        assert len(fake_tts) == 2
+
+        # Historique : user + assistant ajoutés.
+        history = session_state["llm_history"]
+        roles = [m["role"] for m in history._messages]
+        assert roles == ["user", "assistant"]
+
+    @pytest.mark.asyncio
+    async def test_tour_avec_tool_call(self, fake_llm, fake_tts, direct_config,
+                                       monkeypatch):
+        from src.realtime import direct_mode, tools
+
+        direct_config.split_min_chars = 5
+        direct_config.tools_enabled = True
+
+        # Scénario 1 : "Je regarde" + tool call web_search.
+        tool_chunk = LLMChunk(
+            kind="tool_calls",
+            tool_calls={0: SimpleNamespace(
+                id="call_1", name="web_search",
+                arguments='{"query": "météo paris"}',
+                as_openai_tool_call=lambda: {
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "web_search",
+                                 "arguments": '{"query": "météo paris"}'},
+                },
+            )},
+        )
+        # Scénario 2 : réponse finale après le résultat de l'outil.
+        fake_llm.scenarios[:] = [
+            [
+                _content_chunk("Je regarde."),
+                tool_chunk,
+                _done_chunk(finish="tool_calls"),
+            ],
+            [
+                _content_chunk("Il fait 15 degrés à Paris."),
+                _done_chunk(),
+            ],
+        ]
+
+        executed = []
+
+        async def fake_execute(name, arguments):
+            executed.append((name, arguments))
+            return "1. Météo Paris\n   15 degrés"
+
+        monkeypatch.setattr(tools, "execute_tool", fake_execute)
+        monkeypatch.setattr(direct_mode.tools, "execute_tool", fake_execute)
+
+        ws = FakeWebSocket()
+        session_state = {}
+        await direct_mode.run_direct_turn(ws, session_state, "Il fait quel temps à Paris ?")
+
+        # L'outil a été exécuté avec les bons arguments.
+        assert executed == [("web_search", '{"query": "météo paris"}')]
+
+        # Le LLM a été appelé 2 fois (2e avec le résultat d'outil).
+        assert len(fake_llm.instances[0].calls) == 2
+        second_call = fake_llm.instances[0].calls[1]
+        assert any(m["role"] == "tool" for m in second_call)
+
+        # Le texte pré-tool ("Je regarde") a été flushé et prononcé.
+        assert any("Je regarde" in t for t in fake_tts)
+        # Et la réponse finale aussi.
+        assert any("15 degrés" in t for t in fake_tts)
+
+        types = ws.types()
+        assert types[-1] == "response.done"
+
+    @pytest.mark.asyncio
+    async def test_erreur_llm_session_continue(self, fake_llm, fake_tts,
+                                               direct_config, monkeypatch):
+        from src.realtime import direct_mode
+        from src.realtime.llm_client import StrataLLMError
+
+        class BrokenClient:
+            def __init__(self, config):
+                pass
+
+            async def stream_chat(self, messages):
+                raise StrataLLMError("Strata HS")
+                yield  # pragma: no cover
+
+        direct_config.split_min_chars = 10
+        monkeypatch.setattr(direct_mode, "StrataLLMClient", BrokenClient)
+
+        ws = FakeWebSocket()
+        session_state = {}
+        await direct_mode.run_direct_turn(ws, session_state, "Question")
+
+        assert "error" in ws.types()
+
+    @pytest.mark.asyncio
+    async def test_history_system_prompt_injecté(self, fake_llm, fake_tts,
+                                                 direct_config):
+        from src.realtime import direct_mode
+
+        direct_config.split_min_chars = 5
+        fake_llm.scenarios[:] = [[_content_chunk("Réponse."), _done_chunk()]]
+
+        ws = FakeWebSocket()
+        session_state = {}
+        await direct_mode.run_direct_turn(ws, session_state, "Question")
+
+        first_call = fake_llm.instances[0].calls[0]
+        assert first_call[0]["role"] == "system"
+        assert direct_config.llm_system_prompt[:20] in first_call[0]["content"]

@@ -6,13 +6,26 @@ si ``enabled`` est vrai (``REALTIME_ENABLED=true``) — comportement par défaut
 ``false`` : zéro régression sur l'app existante.
 """
 
+import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 
 def _env_bool(name: str, default: str = "false") -> bool:
     """Interprète une variable d'env booléenne ("true"/"1"/"yes" → True)."""
     return os.getenv(name, default).strip().lower() in ("true", "1", "yes")
+
+
+def _env_json(name: str, default: str) -> Any:
+    """Interprète une variable d'env JSON (défaut si absente/invalide)."""
+    raw = os.getenv(name)
+    if not raw:
+        return json.loads(default)
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return json.loads(default)
 
 
 @dataclass
@@ -38,9 +51,65 @@ class RealtimeConfig:
     max_turns: int = int(os.getenv("REALTIME_MAX_TURNS", "0"))  # 0 = illimité
     session_timeout_s: int = int(os.getenv("REALTIME_SESSION_TIMEOUT_S", "300"))
 
-    # Mode d'orchestration : "pipeline" (V1, délégation OWUI) — "direct" (V2)
-    # n'est pas encore implémenté.
+    # Mode d'orchestration : "pipeline" (V1, délégation OWUI) ou "direct"
+    # (V2, appel LLM Strata direct depuis le serveur — OWUI hors de la boucle
+    # LLM). Le mode est FIGÉ au démarrage : il ne varie jamais en cours de
+    # session (contrainte Strata : signature de requête constante).
     mode: str = os.getenv("REALTIME_MODE", "pipeline")
+
+    # ------------------------------------------------------------------
+    # Mode "direct" (V2) — LLM Strata (endpoint OpenAI-compatible)
+    # ------------------------------------------------------------------
+
+    # Base URL de l'infra LLM (ex. http://strata:8000/v1). Requis si mode=direct.
+    llm_url: str = os.getenv("REALTIME_LLM_URL", "").rstrip("/")
+    # Clé API Strata (en-tête Authorization: Bearer).
+    llm_api_key: str = os.getenv("REALTIME_LLM_API_KEY", "")
+    # Nom du modèle de chat (ex. "qwen4").
+    llm_model: str = os.getenv("REALTIME_LLM_MODEL", "qwen4")
+    # Corps JSON fusionné dans CHAQUE requête chat (raisonnement désactivé,
+    # etc.) : ex. {"chat_template_kwargs": {"enable_thinking": false}} ou
+    # {"reasoning": {"enabled": false}} selon l'API de Strata.
+    llm_extra_body: Any = field(default_factory=lambda: _env_json(
+        "REALTIME_LLM_EXTRA_BODY", "{}"))
+    # Prompt système vocal (réponses courtes, oral, sans markdown).
+    llm_system_prompt: str = os.getenv(
+        "REALTIME_LLM_SYSTEM_PROMPT",
+        "Tu es un assistant vocal. Réponds en 1 à 3 phrases courtes, à l'oral,"
+        " sans markdown ni liste. Réponds dans la langue de l'utilisateur."
+        " Si tu lances une recherche web, commence par dire : je regarde.",
+    )
+    # max_tokens de sortie : CONSTANT sur tous les appels (signature Strata).
+    llm_max_tokens: int = int(os.getenv("REALTIME_LLM_MAX_TOKENS", "512"))
+    # Température : constante également (signature Strata).
+    llm_temperature: float = float(os.getenv("REALTIME_LLM_TEMPERATURE", "0.7"))
+    # Timeout HTTP par appel LLM (secondes).
+    llm_timeout_s: float = float(os.getenv("REALTIME_LLM_TIMEOUT_S", "60"))
+
+    # Budget de contexte envoyé au LLM (tokens estimés). FIGÉ : ne jamais
+    # varier entre les tours (Strata ne recharge pas le modèle si le contexte
+    # change). Changer cette valeur = reconfigurer Strata.
+    history_max_tokens: int = int(os.getenv("REALTIME_HISTORY_MAX_TOKENS", "2000"))
+
+    # Function calling côté serveur (V2) : FIGÉ au démarrage, jamais variable
+    # d'un tour à l'autre (le champ "tools" change le template → reload Strata).
+    tools_enabled: bool = _env_bool("REALTIME_TOOLS_ENABLED", "false")
+    # Provider de recherche web : "tavily" | "searxng" | "brave".
+    web_search_api: str = os.getenv("REALTIME_WEB_SEARCH_API", "tavily")
+    web_search_api_key: str = os.getenv("REALTIME_WEB_SEARCH_API_KEY", "")
+    # URL de l'API de recherche (SearxNG auto-hébergé : http://searx:8080).
+    web_search_url: str = os.getenv("REALTIME_WEB_SEARCH_URL", "")
+    web_search_max_results: int = int(os.getenv("REALTIME_WEB_SEARCH_MAX_RESULTS", "5"))
+    # Timeout dur d'exécution d'un outil (secondes).
+    tool_timeout_s: float = float(os.getenv("REALTIME_TOOL_TIMEOUT_S", "5"))
+    # Troncature du résultat d'outil réinjecté au LLM (caractères).
+    tool_max_result_chars: int = int(os.getenv("REALTIME_TOOL_MAX_RESULT_CHARS", "2000"))
+
+    # Splitter : longueur minimale de tokens avant de chercher une fin de
+    # phrase (réduit le nombre d'allers-retours TTS sur les micro-réponses).
+    split_min_chars: int = int(os.getenv("REALTIME_SPLIT_MIN_CHARS", "60"))
+    # Longueur maximale d'une phrase avant découpage forcé aux espaces.
+    split_max_chars: int = int(os.getenv("REALTIME_SPLIT_MAX_CHARS", "240"))
 
     # Fréquence d'échantillonnage PCM imposée par OWUI (les deux sens).
     sample_rate: int = int(os.getenv("REALTIME_SAMPLE_RATE", "24000"))

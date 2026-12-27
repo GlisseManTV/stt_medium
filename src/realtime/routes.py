@@ -6,12 +6,19 @@ Open WebUI se connecte en WebSocket avec ``Authorization: Bearer <API_KEY>``
 ``REALTIME_ENABLED=true`` (voir :mod:`src.realtime.config`) — aucune
 régression possible sur l'app existante.
 
-Pipeline V1 (orchestration complète branchée dans les étapes suivantes) :
-VAD Silero → Whisper partagé (resample 24k→16k) → tool call
-``generate_chat_completion`` (OWUI exécute le chat) → résultat reçu via
-``conversation.item.create`` → phrases → XTTS partagé → ``response.audio.delta``
-PCM 24 kHz mono base64. Les modèles sont TOUJOURS partagés via le
-``ModelManager`` (``app.state.model_manager``).
+Deux modes d'orchestration (``REALTIME_MODE``, FIGÉ au démarrage) :
+
+- ``pipeline`` (V1) : VAD Silero → Whisper partagé (resample 24k→16k) → tool
+  call ``generate_chat_completion`` (OWUI exécute le chat avec ses outils)
+  → résultat reçu via ``conversation.item.create`` → phrases → XTTS partagé
+  → ``response.audio.delta`` PCM 24 kHz mono base64.
+- ``direct`` (V2) : le serveur appelle l'infra LLM Strata directement
+  (streaming SSE, voir :mod:`src.realtime.direct_mode`) : phrases prononcées
+  au fil de l'eau, outils (web_search) exécutés côté serveur. OWUI redevient
+  un simple micro/haut-parleur.
+
+Les modèles sont TOUJOURS partagés via le ``ModelManager``
+(``app.state.model_manager``).
 """
 
 import base64
@@ -419,11 +426,19 @@ async def _transcribe_pending_audio(websocket: WebSocket, session_state: dict) -
     if rt is not None:
         rt.on_transcript(transcript)
 
-    # Relais V1 : ack TTS « je regarde » puis tool call generate_chat_completion
-    # vers OWUI (qui exécute le chat avec système, outils, RAG, historique).
-    await tools_relay.relay_transcript_to_owui(websocket, session_state, transcript)
-    if rt is not None:
-        rt.on_tool_call_emitted()
+    # Orchestration selon le mode (FIGÉ au démarrage) :
+    # - "direct" (V2) : appel LLM Strata direct, streaming phrase par phrase,
+    #   outils exécutés côté serveur (OWUI hors de la boucle LLM) ;
+    # - "pipeline" (V1) : ack TTS « je regarde » puis tool call
+    #   generate_chat_completion vers OWUI (chat + outils + RAG délégués).
+    if realtime_config.mode == "direct":
+        from . import direct_mode
+
+        await direct_mode.run_direct_turn(websocket, session_state, transcript)
+    else:
+        await tools_relay.relay_transcript_to_owui(websocket, session_state, transcript)
+        if rt is not None:
+            rt.on_tool_call_emitted()
 
 
 async def _handle_conversation_item_create(websocket: WebSocket, session_state: dict,

@@ -64,12 +64,40 @@ Provider Realtime compatible OpenAI Realtime API pour Open WebUI (pipeline V1 : 
 | `REALTIME_TOOL_ACK` | `je regarde` | Phrase TTS prononcée immédiatement (« je regarde ») avant l'attente de la réponse du chat OWUI. Chaîne vide = pas d'ack. |
 | `REALTIME_MAX_TURNS` | `0` | Nombre maximum de tours par session (garde-fou). `0` = illimité. |
 | `REALTIME_SESSION_TIMEOUT_S` | `300` | Timeout d'inactivité (secondes) : la session est fermée sans activité client. |
-| `REALTIME_MODE` | `pipeline` | Mode d'orchestration : `pipeline` (V1, délégation OWUI). Le mode `direct` (V2, Strata) n'est pas implémenté. |
+| `REALTIME_MODE` | `pipeline` | Mode d'orchestration : `pipeline` (V1, délégation OWUI) ou `direct` (V2, appel LLM Strata direct — OWUI hors de la boucle LLM). **FIGÉ au démarrage** (contrainte Strata : signature de requête constante). |
 | `REALTIME_SAMPLE_RATE` | `24000` | Fréquence PCM imposée par OWUI (les deux sens). Ne pas changer. |
 | `REALTIME_STT_SAMPLE_RATE` | `16000` | Fréquence d'entrée native de Whisper (resample 24k → 16k interne). Ne pas changer. |
 | `REALTIME_MODEL_ID` | `stt-realtime` | Identifiant du Voice Model déclaré dans `/v1/models` et attendu par OWUI. |
 
-Dépendances associées (ajoutées à `Docker/requirements.txt`) : `websockets`, `silero-vad`, `soxr`, `numpy`.
+Dépendances associées (ajoutées à `Docker/requirements.txt`) : `websockets`, `silero-vad`, `soxr`, `numpy`, `httpx` (mode direct).
+
+### Mode direct V2 (`REALTIME_MODE=direct`) — LLM Strata hors OWUI
+
+Le serveur appelle l'infra LLM (endpoint OpenAI-compatible) en streaming SSE et streame la réponse phrase par phrase vers OWUI (1er son visé ~1,5-2,5 s). OWUI redevient un simple micro/haut-parleur : ses outils (recherche web, RAG) ne s'appliquent plus sur ce canal — `web_search` est réimplémenté côté serveur (tableau ci-dessous).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `REALTIME_LLM_URL` | *(vide)* | Base URL de l'infra LLM Strata (ex. `http://strata:8000/v1`). **Requis si mode=direct** (sinon WARN au démarrage et erreur par tour). |
+| `REALTIME_LLM_API_KEY` | *(vide)* | Clé API Strata (en-tête `Authorization: Bearer`). |
+| `REALTIME_LLM_MODEL` | `qwen4` | Nom du modèle de chat. |
+| `REALTIME_LLM_EXTRA_BODY` | `{}` | Objet JSON fusionné dans CHAQUE requête chat — ex. `{"chat_template_kwargs": {"enable_thinking": false}}` pour désactiver le raisonnement de Qwen4 (ou le champ `reasoning` de Strata). Les tokens de reasoning sont de toute façon **filtrés** côté serveur. |
+| `REALTIME_LLM_SYSTEM_PROMPT` | *(prompt vocal intégré)* | Prompt système : réponses courtes, oral, sans markdown, annonce « je regarde » avant recherche. |
+| `REALTIME_LLM_MAX_TOKENS` | `512` | `max_tokens` de sortie — **constant** sur tous les appels (signature Strata). |
+| `REALTIME_LLM_TEMPERATURE` | `0.7` | Température — constante également. |
+| `REALTIME_LLM_TIMEOUT_S` | `60` | Timeout HTTP par appel LLM. |
+| `REALTIME_LLM_MAX_TOOL_ROUNDS` | `3` | Nombre maximum de relances LLM après un tool call (anti-boucle). |
+| `REALTIME_HISTORY_MAX_TOKENS` | `2000` | Budget de contexte envoyé au LLM (tokens estimés, `len//4`). **FIGÉ** : l'historique ne dépasse jamais ce budget (fenêtre glissante, system prompt préservé). ⚠️ Changer cette valeur = reconfigurer Strata (le modèle n'est pas rechargé si le contexte change). |
+| `REALTIME_TOOLS_ENABLED` | `false` | Active le function calling côté serveur (`web_search`). **FIGÉ au démarrage** : le champ `tools` de la requête ne varie jamais en cours de session (sinon changement de template → reload Strata). |
+| `REALTIME_WEB_SEARCH_API` | `tavily` | Provider de recherche : `tavily`, `searxng` (auto-hébergé, utiliser `REALTIME_WEB_SEARCH_URL`) ou `brave`. |
+| `REALTIME_WEB_SEARCH_API_KEY` | *(vide)* | Clé Tavily/Brave (inutile pour SearxNG). |
+| `REALTIME_WEB_SEARCH_URL` | *(vide)* | URL de l'API (SearxNG : `http://searx:8080`). |
+| `REALTIME_WEB_SEARCH_MAX_RESULTS` | `5` | Nombre de résultats. |
+| `REALTIME_TOOL_TIMEOUT_S` | `5` | Timeout dur par exécution d'outil (l'erreur est retournée au LLM, qui en informe oralement). |
+| `REALTIME_TOOL_MAX_RESULT_CHARS` | `2000` | Troncature du résultat d'outil réinjecté au LLM (protège le budget de contexte). |
+| `REALTIME_SPLIT_MIN_CHARS` | `60` | Seuil de bufferisation du splitter (évite un TTS par mot). |
+| `REALTIME_SPLIT_MAX_CHARS` | `240` | Plafond de phrase (découpage forcé aux espaces). |
+
+**Ce qui est perdu vs mode `pipeline`** : RAG base de connaissances OWUI, sélection d'outils à l'interface, prompt/modèle OWUI (le prompt vocal est `REALTIME_LLM_SYSTEM_PROMPT`). En contrepartie : latence minimale et contexte maîtrisé.
 
 ### Comportement pendant une session
 

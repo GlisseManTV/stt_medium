@@ -238,6 +238,28 @@ if _realtime_config.enabled:
     app.include_router(realtime_router)
     logger.info("[REALTIME] Router /v1/realtime monté")
 
+    # Validation du mode d'orchestration (V1 pipeline / V2 direct).
+    if _realtime_config.mode == "direct":
+        if not _realtime_config.llm_url:
+            logger.warning(
+                "[REALTIME] Mode direct SANS REALTIME_LLM_URL — les tours "
+                "échoueront (événement error). Configurer l'infra LLM Strata."
+            )
+        else:
+            logger.info(
+                "[REALTIME] Mode direct: LLM=%s model=%s tools=%s "
+                "history_max_tokens=%d",
+                _realtime_config.llm_url,
+                _realtime_config.llm_model,
+                _realtime_config.tools_enabled,
+                _realtime_config.history_max_tokens,
+            )
+    elif _realtime_config.mode != "pipeline":
+        logger.warning(
+            "[REALTIME] REALTIME_MODE=%r inconnu — le relais V1 (pipeline) "
+            "s'appliquera", _realtime_config.mode,
+        )
+
 
 if __name__ == "__main__":
     import uvicorn

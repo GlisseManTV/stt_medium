@@ -118,7 +118,7 @@ class RealtimeSession:
 
     session_id: str
     model_manager: Any = None
-    config: RealtimeConfig = field(default=realtime_config)
+    config: RealtimeConfig = field(default_factory=lambda: realtime_config)
     on_timeout: Optional[Callable[[], None]] = None
 
     def __post_init__(self):

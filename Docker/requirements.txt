@@ -36,6 +36,8 @@ websockets
 silero-vad
 soxr
 numpy
+# Mode direct V2 : appels streaming SSE vers l'infra LLM (Strata) + web_search
+httpx
 # Dev / tests
 pytest
 pytest-asyncio
