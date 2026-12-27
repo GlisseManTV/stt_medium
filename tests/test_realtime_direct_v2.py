@@ -1134,9 +1134,11 @@ class TestContextSnapshotNotSynthesized:
         assert "llm_history" not in session_state
 
     @pytest.mark.asyncio
-    async def test_pipeline_avec_tool_call_en_attente_prononcé(self, route_config,
-                                                                monkeypatch):
-        """Mode V1 : résultat OWUI attendu (drapeau posé) → TTS déclenché une fois."""
+    async def test_pipeline_function_call_output_matché_prononcé(self, route_config,
+                                                                  monkeypatch):
+        """Mode V1 : seul un ``function_call_output`` dont le ``call_id``
+        correspond au tool call en attente est prononcé (matching strict —
+        bug prod : snapshot consommé via l'ancien drapeau booléen)."""
         from src.realtime import routes
 
         route_config.mode = "pipeline"
@@ -1151,20 +1153,58 @@ class TestContextSnapshotNotSynthesized:
         monkeypatch.setattr(routes, "speak_text_over_ws", fake_speak)
 
         ws = FakeWebSocket()
-        session_state = {"pending_tool_result": True}
-        await routes._handle_conversation_item_create(ws, session_state,
-                                                      _snapshot_event())
+        session_state = {"pending_tool_call": {"call_id": "call_1", "watchdog": None}}
 
-        assert spoken == [_SNAPSHOT_TEXT]
-        # Le drapeau est consommé : un item identique suivant est ignoré.
-        assert session_state["pending_tool_result"] is False
-        await routes._handle_conversation_item_create(ws, session_state,
-                                                      _snapshot_event())
+        def _result_event(call_id):
+            return protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {
+                "item": {
+                    "type": "function_call_output", "call_id": call_id,
+                    "output": json.dumps(
+                        {"status": "completed", "answer": "Il fait beau."}),
+                },
+            })
+
+        # call_id correspondant → prononcé, attente consommée.
+        await routes._handle_conversation_item_create(
+            ws, session_state, _result_event("call_1"))
+        assert spoken == ["Il fait beau."]
+        assert session_state["pending_tool_call"] is None
+
+        # Doublon / call_id inconnu → ignoré (pas de 2e synthèse).
+        await routes._handle_conversation_item_create(
+            ws, session_state, _result_event("call_1"))
+        await routes._handle_conversation_item_create(
+            ws, session_state, _result_event("call_AUTRE"))
         assert len(spoken) == 1
 
     @pytest.mark.asyncio
-    async def test_relay_v1_marque_pending_tool_result(self, monkeypatch):
-        """Le relais V1 pose ``pending_tool_result`` après le tool call."""
+    async def test_pipeline_snapshot_pendant_attente_ne_est_pas_consommé(self,
+                                                                         route_config,
+                                                                         monkeypatch):
+        """Bug 1 (prod) : snapshot ``chat_context_N`` reçu pendant l'attente
+        du tool call → stocké silencieusement, le tool call reste en attente."""
+        from src.realtime import routes
+
+        route_config.mode = "pipeline"
+
+        async def fail_tts(*args, **kwargs):
+            raise AssertionError("Un snapshot ne doit jamais être synthétisé")
+
+        monkeypatch.setattr(routes, "speak_text_over_ws", fail_tts)
+
+        ws = FakeWebSocket()
+        session_state = {"pending_tool_call": {"call_id": "call_1", "watchdog": None}}
+        await routes._handle_conversation_item_create(
+            ws, session_state, _snapshot_event())
+
+        assert ws.sent == []
+        assert session_state["pending_tool_call"]["call_id"] == "call_1"
+        assert _SNAPSHOT_TEXT in session_state.get("chat_context_snapshot", "")
+
+    @pytest.mark.asyncio
+    async def test_relay_v1_marque_pending_tool_call(self, monkeypatch):
+        """Le relais V1 pose ``pending_tool_call`` (call_id + watchdog) après
+        le tool call émis au format Bridge OWUI."""
         from src.realtime import tools_relay
 
         async def no_ack(websocket, session_state):
@@ -1173,9 +1213,22 @@ class TestContextSnapshotNotSynthesized:
         monkeypatch.setattr(tools_relay, "speak_ack", no_ack)
 
         ws = FakeWebSocket()
-        session_state = {}
-        await tools_relay.relay_transcript_to_owui(ws, session_state,
-                                                   "Quel temps fait-il ?")
-        assert session_state["pending_tool_result"] is True
-        # Le tool call a bien été émis au client.
-        assert "response.function_call_arguments.done" in ws.types()
+        session_state = {"last_transcript_item_id": "item_9"}
+        try:
+            await tools_relay.relay_transcript_to_owui(ws, session_state,
+                                                       "Quel temps fait-il ?")
+            pending = session_state["pending_tool_call"]
+            assert pending["call_id"].startswith("call_")
+            assert pending["input_item_id"] == "item_9"
+            # Le tool call a bien été émis au client (format Bridge complet).
+            types = ws.types()
+            assert "response.created" in types
+            assert "response.output_item.done" in types
+            item_done = next(e for e in ws.sent
+                             if e["type"] == "response.output_item.done")
+            assert item_done["item"]["call_id"] == pending["call_id"]
+            assert json.loads(item_done["item"]["arguments"]) == {
+                "request": "Quel temps fait-il ?"}
+        finally:
+            tools_relay.cancel_pending_tool_call(session_state)
+        assert session_state["pending_tool_call"] is None

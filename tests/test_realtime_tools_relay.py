@@ -6,6 +6,7 @@ le modèle partagé (XTTS mocké), streaming de chunks PCM, et flux WS bout-en-b
 mocké (transcript → ack → tool call → résultat → audio).
 """
 
+import asyncio
 import base64
 import json
 import math
@@ -143,23 +144,73 @@ class TestSendAudioPcm:
 
 
 # ---------------------------------------------------------------------------
-# emit_tool_call
+# emit_tool_call : cycle de vie complet au format Bridge OWUI
 # ---------------------------------------------------------------------------
 
 class TestEmitToolCall:
     @pytest.mark.asyncio
-    async def test_function_call_arguments_done(self):
+    async def test_tool_call_lifecycle_owui(self):
+        """Le Bridge OWUI ne déclenche la délégation que sur
+        ``response.output_item.done`` (item function_call completed,
+        arguments {"request": ...}) précédé de ``response.created`` avec
+        ``metadata.input_item_id`` — bug prod : ``function_call_arguments.done``
+        seul était ignoré par OWUI (aucun résultat jamais reçu)."""
         ws = FakeWebSocket()
-        session = {"current_item_id": "item_42"}
-        await emit_tool_call(ws, session, "quel temps il fait ?")
+        session = {"last_transcript_item_id": "item_42",
+                   "current_item_id": "item_42"}
+        try:
+            await emit_tool_call(ws, session, "quel temps il fait ?")
 
-        assert len(ws.sent) == 1
-        event = ws.sent[0]
-        assert event["type"] == "response.function_call_arguments.done"
-        assert event["name"] == TOOL_NAME == "generate_chat_completion"
-        assert json.loads(event["arguments"]) == {"prompt": "quel temps il fait ?"}
-        assert event["call_id"].startswith("call_")
-        assert event["item_id"] == "item_42"
+            types = ws.types()
+            assert types == [
+                "response.created",
+                "response.output_item.added",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.done",
+            ]
+            # response.created porte l'input transcrit (frontend :
+            # this.inputs.get(response.metadata.input_item_id)).
+            created = ws.sent[0]
+            assert created["response"]["metadata"]["input_item_id"] == "item_42"
+            assert created["response"]["status"] == "in_progress"
+            # Item function_call ouvert puis complété (même call_id).
+            added = ws.sent[1]["item"]
+            assert added["type"] == "function_call"
+            assert added["status"] == "in_progress"
+            args = ws.sent[2]
+            assert args["name"] == TOOL_NAME == "generate_chat_completion"
+            # Le Bridge valide : clés EXACTEMENT {"request"} (sinon la
+            # connexion Bridge est fermée).
+            assert json.loads(args["arguments"]) == {"request": "quel temps il fait ?"}
+            item_done = ws.sent[3]["item"]
+            assert item_done["type"] == "function_call"
+            assert item_done["status"] == "completed"
+            assert item_done["call_id"] == args["call_id"]
+            assert item_done["call_id"].startswith("call_")
+            assert ws.sent[4]["response"]["status"] == "completed"
+            # Attente stricte par call_id + watchdog armé.
+            pending = session["pending_tool_call"]
+            assert pending["call_id"] == args["call_id"]
+            assert pending["input_item_id"] == "item_42"
+            assert pending["watchdog"] is not None
+        finally:
+            tools_relay.cancel_pending_tool_call(session)
+        assert session["pending_tool_call"] is None
+
+    @pytest.mark.asyncio
+    async def test_arguments_tronques_a_32000(self):
+        """Le Bridge rejette une request > 32000 caractères (fermeture de la
+        connexion) : tronquage défensif."""
+        ws = FakeWebSocket()
+        session = {}
+        try:
+            await emit_tool_call(ws, session, "x" * 40000)
+            args = next(e for e in ws.sent
+                        if e["type"] == "response.function_call_arguments.done")
+            assert len(json.loads(args["arguments"])["request"]) == 32000
+        finally:
+            tools_relay.cancel_pending_tool_call(session)
 
 
 # ---------------------------------------------------------------------------
@@ -216,15 +267,23 @@ class TestRelayTranscript:
 
         monkeypatch.setattr(tools_relay, "synthesize_text_pcm16", fake_synthesize)
         ws = FakeWebSocket()
-        await relay_transcript_to_owui(ws, {"current_item_id": "item_7"}, "bonjour ?")
+        session = {"current_item_id": "item_7"}
+        try:
+            await relay_transcript_to_owui(ws, session, "bonjour ?")
 
-        types = ws.types()
-        # 1) ack : transcript delta + audio delta + audio done
-        assert types[0] == "response.output_audio_transcript.delta"
-        assert "response.output_audio.done" in types
-        # 2) tool call en dernier.
-        assert types[-1] == "response.function_call_arguments.done"
-        assert json.loads(ws.sent[-1]["arguments"]) == {"prompt": "bonjour ?"}
+            types = ws.types()
+            # 1) ack : transcript delta + audio delta + audio done
+            assert types[0] == "response.output_audio_transcript.delta"
+            assert "response.output_audio.done" in types
+            # 2) tool call : cycle de vie complet clos par response.done.
+            assert types[-1] == "response.done"
+            item_done = next(e for e in ws.sent
+                             if e["type"] == "response.output_item.done")
+            assert json.loads(item_done["item"]["arguments"]) == {"request": "bonjour ?"}
+            # Attente du résultat marquée (matching strict par call_id).
+            assert session["pending_tool_call"]["call_id"] == item_done["item"]["call_id"]
+        finally:
+            tools_relay.cancel_pending_tool_call(session)
 
 
 # ---------------------------------------------------------------------------
@@ -417,26 +476,48 @@ class TestToolsRelayWsIntegration:
                     if event["type"] == "response.output_audio.done":
                         break
 
-                # 4) Tool call généré vers OWUI.
+                # 4) Tool call généré vers OWUI : cycle de vie complet
+                #    response.created → output_item.added →
+                #    function_call_arguments.done → output_item.done → response.done.
+                created = json.loads(ws.receive_text())
+                assert created["type"] == "response.created"
+                assert created["response"]["metadata"]["input_item_id"]
+                json.loads(ws.receive_text())  # response.output_item.added
                 tool_call = json.loads(ws.receive_text())
                 assert tool_call["type"] == "response.function_call_arguments.done"
                 assert tool_call["name"] == "generate_chat_completion"
                 assert json.loads(tool_call["arguments"]) == {
-                    "prompt": "quel est la capitale de France ?"
+                    "request": "quel est la capitale de France ?"
                 }
+                item_done = json.loads(ws.receive_text())
+                assert item_done["type"] == "response.output_item.done"
+                assert item_done["item"]["status"] == "completed"
+                call_id = item_done["item"]["call_id"]
+                assert json.loads(ws.receive_text())["type"] == "response.done"
 
-                # 5) OWUI renvoie le résultat du chat → on le prononce.
+                # 5) OWUI renvoie le résultat du chat (format Bridge :
+                #    function_call_output + call_id) → cycle de vie complet.
                 ws.send_text(json.dumps({
                     "type": "conversation.item.create",
-                    "item": {"content": [{"type": "text", "text": "Paris."}]},
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": json.dumps({
+                            "status": "completed", "answer": "Paris."}),
+                    },
                 }))
+                result_created = json.loads(ws.receive_text())
+                assert result_created["type"] == "response.created"
+                assert result_created["response"]["metadata"] == {"call_id": call_id}
+                json.loads(ws.receive_text())  # response.output_item.added
+                json.loads(ws.receive_text())  # response.content_part.added
                 result_delta = json.loads(ws.receive_text())
                 assert result_delta["type"] == "response.output_audio_transcript.delta"
                 assert result_delta["delta"] == "Paris."
-                # Chunks audio + done + response.done.
+                # Chunks audio + audio.done + transcript.done + closings.
                 seen_audio = False
                 seen_response_done = False
-                for _ in range(10):
+                for _ in range(12):
                     event = json.loads(ws.receive_text())
                     if event["type"] == "response.output_audio.delta":
                         seen_audio = True
@@ -448,3 +529,77 @@ class TestToolsRelayWsIntegration:
         # La synthèse a bien été appelée pour l'ack ET pour le résultat.
         assert "je regarde" in synthesized
         assert "Paris." in synthesized
+
+
+# ---------------------------------------------------------------------------
+# Watchdog : timeout sans résultat OWUI (REALTIME_TOOL_RESULT_TIMEOUT_S)
+# ---------------------------------------------------------------------------
+
+class TestToolResultWatchdog:
+    @pytest.mark.asyncio
+    async def test_timeout_sans_resultat_session_debloquee(self, monkeypatch):
+        """Aucun function_call_output dans REALTIME_TOOL_RESULT_TIMEOUT_S :
+        attente abandonnée, response.done status=failed émis, session en
+        écoute (on_tool_result_timeout). Un résultat tardif est ignoré."""
+        monkeypatch.setattr(tools_relay.realtime_config, "tool_result_timeout_s", 0.05)
+
+        class RecordingRT:
+            def __init__(self):
+                self.calls = []
+
+            def on_tool_result_timeout(self):
+                self.calls.append("tool_result_timeout")
+
+        ws = FakeWebSocket()
+        rt = RecordingRT()
+        session = {"rt_session": rt}
+        await emit_tool_call(ws, session, "salut ?")
+        call_id = session["pending_tool_call"]["call_id"]
+
+        # Laisse le watchdog expirer.
+        for _ in range(100):
+            if session["pending_tool_call"] is None:
+                break
+            await asyncio.sleep(0.02)
+
+        assert session["pending_tool_call"] is None
+        assert rt.calls == ["tool_result_timeout"]
+        dones = [e for e in ws.sent if e["type"] == "response.done"]
+        assert dones and dones[-1]["response"]["status"] == "failed"
+
+        # Un résultat OWUI tardif (call_id déjà abandonné) est ignoré :
+        # aucune synthèse, aucun événement de tour émis.
+        from src.realtime import routes
+
+        session["rt_session"] = None
+        event = protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {
+            "item": {
+                "type": "function_call_output", "call_id": call_id,
+                "output": json.dumps({"status": "completed", "answer": "tardif"}),
+            },
+        })
+        await routes._handle_conversation_item_create(ws, session, event)
+        assert not any(e["type"] == "response.output_audio.delta" for e in ws.sent)
+
+    @pytest.mark.asyncio
+    async def test_annulation_pending_annule_le_watchdog(self):
+        """cancel_pending_tool_call annule le watchdog : pas de response.done
+        failed après annulation (clear buffer / fermeture session)."""
+        monkeypatch_timeout = 5.0
+        ws = FakeWebSocket()
+        session = {}
+        try:
+            old = tools_relay.realtime_config.tool_result_timeout_s
+            tools_relay.realtime_config.tool_result_timeout_s = monkeypatch_timeout
+            try:
+                await emit_tool_call(ws, session, "salut ?")
+            finally:
+                tools_relay.realtime_config.tool_result_timeout_s = old
+            assert session["pending_tool_call"]["watchdog"] is not None
+            tools_relay.cancel_pending_tool_call(session)
+            assert session["pending_tool_call"] is None
+            # Aucun terminal « failed » n'est émis par un watchdog annulé.
+            dones = [e for e in ws.sent if e["type"] == "response.done"]
+            assert all(e["response"]["status"] == "completed" for e in dones)
+        finally:
+            tools_relay.cancel_pending_tool_call(session)

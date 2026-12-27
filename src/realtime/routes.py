@@ -235,6 +235,9 @@ async def realtime_endpoint(websocket: WebSocket, model: str = None):
             except Exception:
                 pass
     finally:
+        # Tool call OWUI en attente (mode pipeline) : annule son watchdog
+        # (sinon tâche pendante à la fermeture de boucle).
+        tools_relay.cancel_pending_tool_call(session_state)
         # Relâchement du verrou ModelManager + annulation du watchdog.
         await rt_session.close()
 
@@ -454,6 +457,27 @@ async def _handle_response_create(websocket: WebSocket, session_state: dict,
     plus aucune réponse ne serait demandée).
     """
     rt = _rt(session_state)
+
+    if realtime_config.mode != "direct":
+        # Mode pipeline : le tour est piloté par la VAD serveur + le relais
+        # tool call ; le résultat OWUI est prononcé à la réception du
+        # ``function_call_output``. Ce ``response.create`` (émis par le Bridge
+        # après ``bridge.respond`` — transcription ou résultat d'outil) n'a
+        # rien à déclencher. MAIS il faut débloquer la file de commandes du
+        # client : ses drapeaux ``responseRequested``/``activeResponse`` ne
+        # sont libérés que par ``response.created``/``response.done`` et son
+        # ``flush()`` est gelé tant qu'ils sont posés (sinon plus aucune
+        # commande ``bridge.*`` n'est émise par le frontend). On absorbe donc
+        # avec un cycle de vie minimal (created → done, ids neufs).
+        absorb_id = protocol.new_id("resp")
+        logger.info("[REALTIME] response.create reçu — mode pipeline : absorbé "
+                    "(cycle de vie minimal), le tour VAD/relais est en charge "
+                    "(metadata=%s)",
+                    json.dumps((event.payload.get("response") or {}).get("metadata") or {})[:200])
+        await _send_event(websocket, protocol.response_created_event(absorb_id))
+        await _send_event(websocket, protocol.response_done_event(absorb_id))
+        return
+
     if rt is not None and rt.state in (RealtimeState.TRANSCRIBING,
                                        RealtimeState.GENERATING,
                                        RealtimeState.SPEAKING):
@@ -461,11 +485,6 @@ async def _handle_response_create(websocket: WebSocket, session_state: dict,
         # (response.created → ... → response.done) libérera le client.
         logger.info("[REALTIME] response.create reçu — tour déjà en cours "
                     "(état=%s), ignoré", rt.state.value)
-        return
-
-    if realtime_config.mode != "direct":
-        logger.info("[REALTIME] response.create reçu — mode pipeline : le tour "
-                    "VAD/relais est déjà en charge, ignoré")
         return
 
     response_cfg = event.payload.get("response") or {}
@@ -635,8 +654,9 @@ async def _handle_audio_clear(websocket: WebSocket, session_state: dict) -> None
         vad.reset()
     session_state["pending_audio"] = b""
     session_state["current_item_id"] = None
-    # Annulation : le résultat OWUI en attente (V1) n'est plus prononçable.
-    session_state["pending_tool_result"] = False
+    # Annulation : le résultat OWUI en attente (V1) n'est plus prononçable
+    # (watchdog du tool call annulé, attente vidée).
+    tools_relay.cancel_pending_tool_call(session_state)
     logger.info("[REALTIME] Buffer audio annulé par le client")
     await _send_event(websocket, protocol.input_audio_cleared_event())
 
@@ -769,7 +789,7 @@ async def _transcribe_pending_audio(websocket: WebSocket, session_state: dict) -
 
 async def _handle_conversation_item_create(websocket: WebSocket, session_state: dict,
                                            event: protocol.RealtimeEvent) -> None:
-    """``conversation.item.create`` — résultat du chat OWUI ou snapshot de contexte.
+    """``conversation.item.create`` — résultat du tool call ou snapshot de contexte.
 
     Deux formes selon le mode et le contexte :
 
@@ -779,18 +799,24 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
       ``session.update``) : ils sont stockés en silence dans le
       :class:`~src.realtime.context.BoundedHistory` (leur seul but) et
       JAMAIS synthétisés en TTS.
-    - **Mode pipeline (V1)** : seul un résultat attendu (drapeau
-      ``pending_tool_result`` posé par ``tools_relay.relay_transcript_to_owui``)
-      est prononcé. Un snapshot reçu avant tout tour utilisateur (ou sans tool
-      call en attente) est ignoré — sinon le contexte anglais d'OWUI serait
-      synthétisé phrase par phrase à chaque connexion.
+    - **Mode pipeline (V1)** : seul un item ``type="function_call_output"``
+      dont le ``call_id`` correspond au tool call EN ATTENTE
+      (``session_state["pending_tool_call"]`` posé par
+      :func:`src.realtime.tools_relay.emit_tool_call`) est consommé comme
+      résultat du chat OWUI. Tout autre item (snapshot de contexte
+      ``chat_context_N`` du Bridge, résultat périmé d'un call_id inconnu) est
+      stocké/ignoré silencieusement — bug prod : le snapshot anglais d'OWUI
+      consommé comme résultat via l'ancien drapeau ``pending_tool_result``
+      et synthétisé phrase par phrase à l'utilisateur.
     """
-    text = tools_relay.extract_tool_result_text(event)
-    if not text:
-        logger.debug("[REALTIME] conversation.item.create sans texte exploitable — ignoré")
-        return
+    item = event.payload.get("item")
+    item = item if isinstance(item, dict) else {}
 
     if realtime_config.mode == "direct":
+        text = tools_relay.extract_tool_result_text(event)
+        if not text:
+            logger.debug("[REALTIME] conversation.item.create sans texte exploitable — ignoré")
+            return
         # Snapshot de contexte : stocké dans l'historique LLM, jamais prononcé.
         from . import direct_mode
 
@@ -802,40 +828,121 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
         )
         return
 
-    # Mode pipeline (V1) : on ne synthétise que si un tool call
-    # generate_chat_completion attend son résultat d'OWUI.
-    if not session_state.get("pending_tool_result"):
+    # Mode pipeline (V1) : matching STRICT par call_id — seul le résultat du
+    # tool call en attente est prononcé (voir _handle_pipeline_tool_result).
+    if item.get("type") == "function_call_output":
+        await _handle_pipeline_tool_result(websocket, session_state, event)
+        return
+
+    # Snapshot de contexte OWUI (Bridge ``bridge.context`` : item
+    # ``chat_context_N``, type message) ou tout autre item non-exploitable :
+    # stocké silencieusement comme contexte local de session, JAMAIS synthétisé.
+    text = tools_relay.extract_tool_result_text(event)
+    if not text:
+        logger.debug("[REALTIME] conversation.item.create sans texte exploitable — ignoré")
+        return
+    session_state["chat_context_snapshot"] = text[:65536]
+    logger.info(
+        "[REALTIME] Snapshot de contexte OWUI reçu (%d caractères, item.id=%s) "
+        "— stocké silencieusement, aucune synthèse TTS",
+        len(text), item.get("id"),
+    )
+
+
+async def _handle_pipeline_tool_result(websocket: WebSocket, session_state: dict,
+                                       event: protocol.RealtimeEvent) -> None:
+    """Résultat du tool call ``generate_chat_completion`` (mode pipeline).
+
+    Matching strict : seul un item ``function_call_output`` dont le
+    ``call_id`` correspond au tool call en attente
+    (``session_state["pending_tool_call"]``) est consommé — les snapshots de
+    contexte et les résultats périmés (call_id inconnu/déjà resolved) sont
+    ignorés sans synthèse.
+
+    La réponse est ensuite prononcée avec le CYCLE DE VIE COMPLET
+    (``response.created`` → ``output_item.added`` → ``content_part.added`` →
+    transcript/audio deltas → ``audio.done`` → ``transcript.done`` →
+    ``content_part.done`` → ``output_item.done`` → ``response.done``),
+    identique au chemin direct (``run_direct_turn``) et journalisée en mode
+    ``REALTIME_PROTOCOL_DEBUG`` — bug prod : aucun événement de tour visible
+    dans les logs et pas de cycle de vie pour le client OWUI Bridge >= 0.12.
+    """
+    parsed = tools_relay.extract_tool_result_answer(event)
+    if parsed is None:  # pragma: no cover — déjà filtré par l'appelant
+        logger.debug("[REALTIME] function_call_output sans payload — ignoré")
+        return
+    call_id, status, answer = parsed
+
+    pending = session_state.get("pending_tool_call")
+    if not pending or pending.get("call_id") != call_id:
         logger.info(
-            "[REALTIME] conversation.item.create sans tool call en attente "
-            "(%d caractères) — snapshot/contexte ignoré, pas de synthèse TTS",
-            len(text),
+            "[REALTIME] Tool result OWUI (call_id=%s) sans tool call en attente "
+            "correspondant — ignoré, pas de synthèse TTS", call_id,
         )
         return
-    session_state["pending_tool_result"] = False
+
+    # Résultat reçu : watchdog annulé, attente consommée (un doublon du même
+    # call_id sera ignoré au tour suivant).
+    tools_relay.cancel_pending_tool_call(session_state)
+
+    rt = _rt(session_state)
+
+    if status != "completed" or not answer:
+        # Résultat non exploitable vocalement (chat en échec/annulé/différé,
+        # ou answer vide) : rien à prononcer — le détail est affiché dans le
+        # chat OWUI. Le tour se termine proprement (retour à l'écoute).
+        logger.info(
+            "[REALTIME] Tool result OWUI status=%s sans answer prononçable — "
+            "tour clos sans synthèse", status,
+        )
+        if rt is not None:
+            rt.on_generation_abandoned("résultat OWUI sans answer")
+        return
 
     model_manager = getattr(websocket.app.state, "model_manager", None)
     if model_manager is None:
         logger.error("[REALTIME] ModelManager absent — résultat OWUI non prononçable")
+        if rt is not None:
+            rt.on_generation_abandoned("ModelManager absent")
         return
 
-    logger.info("[REALTIME] Résultat OWUI reçu (%d caractères) — file TTS phrase par phrase...", len(text))
+    logger.info("[REALTIME] Résultat OWUI reçu (call_id=%s, %d caractères) — "
+                "file TTS phrase par phrase...", call_id, len(answer))
     item_id = protocol.new_id("item")
     response_id = protocol.new_id("resp")
+    full_text = answer.strip()
 
     # Machine à états : GENERATING → SPEAKING (télémétrie t_tool_result).
-    rt = _rt(session_state)
     if rt is not None:
         rt.on_tool_result()
 
-    # Envoi enveloppé : le premier chunk audio horodate t_first_audio.
+    # Cycle de vie complet OBLIGATOIRE (parity chemin direct, 3104f52) :
+    # sans response.created/output_item.added/content_part.added, le client
+    # OWUI Bridge >= 0.12 n'alloue pas de buffer audio proprement ; sans les
+    # événements terminaux il ne réinitialise pas son player.
+    await _send_event(websocket, protocol.response_created_event(
+        response_id, metadata={"call_id": call_id}))
+    await _send_event(websocket, protocol.response_output_item_added_event(
+        response_id, item_id))
+    await _send_event(websocket, protocol.response_content_part_added_event(
+        response_id, item_id))
+
+    # Envoi enveloppé : le premier chunk audio horodate t_first_audio ; chaque
+    # payload est journalisé en mode PROTOCOL_DEBUG (la file TTS envoie du
+    # JSON brut via send_text, pas via _send_event).
     first_audio_marked = {"done": False}
 
     async def send_text_tracked(payload: str) -> None:
+        if realtime_config.protocol_debug:
+            _log_protocol_payload(payload)
         if not first_audio_marked["done"] and '"response.output_audio.delta"' in payload:
             first_audio_marked["done"] = True
             if rt is not None:
                 rt.on_first_audio()
-        await websocket.send_text(payload)
+        try:
+            await websocket.send_text(payload)
+        except Exception as e:
+            logger.debug("[REALTIME] Envoi impossible pendant la synthèse: %s", e)
 
     try:
         # File XTTS partagée : split en phrases → synthèse unitaire →
@@ -843,7 +950,7 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
         # response.output_audio_transcript.delta par phrase.
         spoken = await speak_text_over_ws(
             send_text_tracked,
-            text,
+            full_text,
             model_manager,
             item_id=item_id,
             response_id=response_id,
@@ -879,8 +986,14 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
     completed.add(response_id)
 
     if spoken:
+        # Fermeture du cycle de vie de l'item (spec OpenAI Realtime API) :
+        # content_part.done → output_item.done → response.done avec output.
+        await _send_event(websocket, protocol.response_content_part_done_event(
+            response_id, item_id, full_text))
+        await _send_event(websocket, protocol.response_output_item_done_event(
+            response_id, item_id, full_text))
         await _send_event(websocket, protocol.response_done_event(
-            response_id, item_id=item_id, transcript=text.strip()))
+            response_id, item_id=item_id, transcript=full_text))
     else:
         # Synthèse vide (texte sans phrase exploitable) : clore quand même le
         # cycle de vie — sans response.done terminal le client OWUI peut rester
@@ -895,3 +1008,21 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
     # lecture — les trames micro accumulées sont l'écho du TTS joué chez
     # l'utilisateur et doivent être jetées (fenêtre fixe, jamais repoussée).
     _arm_echo_guard(session_state, "fin de synthèse résultat OWUI")
+
+
+def _log_protocol_payload(payload: str) -> None:
+    """Journalise un événement déjà sérialisé (mode ``REALTIME_PROTOCOL_DEBUG``).
+
+    Utilisé par les émetteurs bas niveau (file TTS ``speak_text_over_ws``)
+    qui envoient du JSON brut : même format que ``_send_event`` pour recoller
+    les logs serveur avec l'état du client OWUI (jamais de base64 complet).
+    """
+    try:
+        data = json.loads(payload)
+        event = protocol.RealtimeEvent(
+            type=data.get("type", "?"),
+            payload={k: v for k, v in data.items() if k != "type"},
+        )
+        logger.info("[REALTIME][PROTOCOL] → %s", protocol.protocol_debug_line(event))
+    except Exception:
+        pass

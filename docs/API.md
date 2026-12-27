@@ -710,9 +710,18 @@ IDLE → LISTENING → CAPTURING → (600 ms silence) → TRANSCRIBING → GENER
 #### V1 pipeline mode (`REALTIME_MODE=pipeline`)
 
 1. Steps 1–3 identical.
-4. A short TTS ack is pronounced immediately (`REALTIME_TOOL_ACK`, default « je regarde »): `response.output_audio_transcript.delta` + `response.output_audio.delta` chunks.
-5. `response.function_call_arguments.done` with the tool `generate_chat_completion` (arguments = `{"prompt": "<transcript>"}`) — OWUI runs the chat model with its tools.
-6. OWUI returns the result via `conversation.item.create` → the text is split into sentences → XTTS (shared model) → `response.output_audio.delta` (PCM 24 kHz base64, ~100 ms chunks) → `response.output_audio.done` → `response.done`.
+2. A short TTS ack is pronounced immediately (`REALTIME_TOOL_ACK`, default « je regarde »): `response.output_audio_transcript.delta` + `response.output_audio.delta` chunks.
+3. Tool call `generate_chat_completion` emitted in the **exact format required by the OWUI Bridge** (verified in `backend/open_webui/routers/audio/realtime.py` `CallProtocol.observe` and frontend `src/lib/utils/realtime.ts`):
+   - `response.created` with `response.metadata.input_item_id` = the transcribed input item id (the OWUI frontend binds the tool call to its transcribed input — without it the frontend raises `Function has no transcribed input`);
+   - `response.output_item.added` (item `type: "function_call"`, status `in_progress`);
+   - `response.function_call_arguments.done` (arguments = `{"request": "<transcript>"}`);
+   - `response.output_item.done` (same item, status `completed`) — **the only event that triggers chat delegation on the OWUI side**; `response.function_call_arguments.done` alone is ignored by the Bridge;
+   - `response.done` (releases the client's `responseRequested` flag).
+   - Arguments must be a JSON object whose keys are **exactly** `{"request"}` (truncated to 32 000 characters) — any other shape makes the Bridge close the connection (`Invalid voice function arguments`).
+4. OWUI returns the result via `conversation.item.create` with an item `type: "function_call_output"` carrying the `call_id` of the pending tool call and `output` = JSON `{"status": ..., "answer": ...}`. **Strict matching**: only the item whose `call_id` matches the pending tool call (`pending_tool_call`) is consumed. Context snapshots (`chat_context_N` items sent by the Bridge via `bridge.context`) and stale results (unknown `call_id`) are stored/ignored silently — never synthesized (production bug: the English OWUI snapshot was consumed as a tool result and read aloud sentence by sentence).
+5. The answer is spoken with the **full response lifecycle** (same sequence as direct mode — see below), `response.created` carrying `metadata.call_id`.
+6. **Timeout**: if no matching `function_call_output` arrives within `REALTIME_TOOL_RESULT_TIMEOUT_S` (default 120 s), the wait is abandoned — `response.done` with status `failed` is emitted (the Bridge does not forward `error` events; it would close the connection) and the session returns to listening.
+7. `response.create` received in pipeline mode (Bridge `bridge.respond` after transcription or after a tool result) triggers no turn (the VAD/relay drives turns) but is **absorbed** with a minimal `response.created` → `response.done` lifecycle: the OWUI frontend freezes its command queue (`flush()`) while `responseRequested`/`activeResponse` are set, and only those events release them.
 
 ### Response event lifecycle (per turn)
 
@@ -771,7 +780,7 @@ Logs every event sent (→) and received (←) on the WebSocket: type, ids (`ite
 | client → server | `session.update` | Audio format, turn_detection, transcription, tools, instructions → answered with `session.updated` |
 | client → server | `input_audio_buffer.append` | Base64 PCM 24 kHz frame |
 | client → server | `input_audio_buffer.commit` / `clear` | Forced end of turn / cancellation |
-| client → server | `conversation.item.create` | `generate_chat_completion` result from OWUI → spoken (context snapshot in direct mode) |
+| client → server | `conversation.item.create` | `function_call_output` (matching `call_id`) = `generate_chat_completion` result from OWUI → spoken with full lifecycle (V1); context snapshots (`chat_context_N`) stored/ignored silently (both modes) |
 | client → server | `conversation.item.delete` / `truncate` | Client lifecycle signals (snapshot replacement, real playback position) → recognized, no server action |
 | client → server | `response.create` | Bridge response request after each user transcript → honored only if a turn was not already launched for that input |
 | client → server | `response.cancel` | Client cancels the running response → audio deltas stop, turn closed with `response.done` status `cancelled`; post-`response.done` cancels are ignored |
@@ -781,7 +790,7 @@ Logs every event sent (→) and received (←) on the WebSocket: type, ids (`ite
 | server → client | `response.created` | Start of a response turn |
 | server → client | `response.output_item.added` | New output item (allocates audio buffer) |
 | server → client | `response.content_part.added` | Audio content part started |
-| server → client | `response.function_call_arguments.done` | Tool call `generate_chat_completion` (V1) |
+| server → client | `response.function_call_arguments.done` + `response.output_item.added`/`.done` (item `function_call`) | Tool call `generate_chat_completion` (V1) — the `output_item.done` (status `completed`) is the event OWUI uses to delegate the chat |
 | server → client | `response.output_audio_transcript.delta` / `.done` | Spoken text (displayed by OWUI) |
 | server → client | `response.output_audio.delta` / `.done` | PCM 24 kHz base64 chunks |
 | server → client | `response.content_part.done` | Audio content part complete |
@@ -793,6 +802,7 @@ Logs every event sent (→) and received (←) on the WebSocket: type, ids (`ite
 
 - `REALTIME_SESSION_TIMEOUT_S` (default 300): inactivity timeout — the session is closed.
 - `REALTIME_MAX_TURNS` (default 0 = unlimited): maximum turns per session.
+- `REALTIME_TOOL_RESULT_TIMEOUT_S` (default 120, pipeline mode): max wait for the OWUI tool result — on expiry the pending tool call is abandoned, `response.done` status `failed` is emitted and the session returns to listening.
 - **ModelManager realtime lock**: while a session is active, the automatic swap timer and OOM eviction are suspended (see [Dynamic Model Swap](#dynamic-model-swap)); `GET /status` exposes `realtime_active`.
 - Per-turn telemetry is logged: `t_speech_end → t_transcript → t_tool_result → t_first_audio` (ms).
 

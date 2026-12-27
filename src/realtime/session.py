@@ -264,6 +264,33 @@ class RealtimeSession:
         self._current_turn.mark("t_tool_result")
         self._transition(RealtimeState.SPEAKING)
 
+    def on_tool_result_timeout(self) -> None:
+        """Timeout d'attente du résultat OWUI (mode pipeline) — GENERATING → LISTENING.
+
+        Le tool call ``generate_chat_completion`` n'a jamais reçu de
+        ``function_call_output`` correspondant (OWUI muet, délégation échouée) :
+        l'attente est abandonnée et la session retourne à l'écoute — sans cette
+        transition, la machine resterait bloquée en GENERATING et les tours
+        suivants (``on_speech_started`` attend LISTENING) seraient refusés.
+        """
+        logger.warning("[REALTIME] Timeout du résultat OWUI — retour à l'écoute")
+        if self.state == RealtimeState.GENERATING:
+            self._transition(RealtimeState.LISTENING)
+        self._schedule_timeout()
+
+    def on_generation_abandoned(self, reason: str) -> None:
+        """Fin de tour SANS audio (résultat OWUI vide/échouvé, manager absent) —
+        GENERATING → LISTENING.
+
+        Le tool call a bien été émis mais rien ne sera prononcé : sans cette
+        transition la machine resterait bloquée en GENERATING et les tours
+        suivants (``on_speech_started`` attend LISTENING) seraient refusés.
+        """
+        logger.info("[REALTIME] Génération abandonnée (%s) — retour à l'écoute", reason)
+        if self.state == RealtimeState.GENERATING:
+            self._transition(RealtimeState.LISTENING)
+        self._schedule_timeout()
+
     def on_first_audio(self) -> None:
         """Premier chunk ``response.output_audio.delta`` envoyé — horodate."""
         self._current_turn.mark("t_first_audio")

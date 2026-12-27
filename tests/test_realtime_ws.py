@@ -236,29 +236,44 @@ class TestRealtimeWsEndToEnd:
                     completed = json.loads(ws.receive_text())
                     assert completed["type"] == "conversation.item.input_audio_transcription.completed"
 
-                    # Ack « je regarde » puis tool call vers OWUI.
+                    # Ack « je regarde » puis tool call vers OWUI (cycle de
+                    # vie complet : created → added → args.done → item.done →
+                    # response.done — format exigé par le Bridge OWUI).
                     ack = json.loads(ws.receive_text())
                     assert ack["type"] == "response.output_audio_transcript.delta"
                     assert ack["delta"] == "je regarde"
                     while True:
                         event = json.loads(ws.receive_text())
-                        if event["type"] == "response.function_call_arguments.done":
+                        if event["type"] == "response.output_item.done":
                             break
-                    assert event["name"] == "generate_chat_completion"
+                    assert event["item"]["type"] == "function_call"
+                    assert event["item"]["status"] == "completed"
+                    assert event["item"]["name"] == "generate_chat_completion"
+                    call_id = event["item"]["call_id"]
+                    assert json.loads(ws.receive_text())["type"] == "response.done"
 
-                    # Résultat OWUI → synthèse phrase par phrase → audio.
+                    # Résultat OWUI (function_call_output + call_id) → cycle
+                    # de vie complet → synthèse phrase par phrase → audio.
                     ws.send_text(json.dumps({
                         "type": "conversation.item.create",
-                        "item": {"content": [{"text": "Paris."}]},
+                        "item": {
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": json.dumps({
+                                "status": "completed", "answer": "Paris."}),
+                        },
                     }))
+                    saw_created = False
                     saw_audio = False
-                    for _ in range(10):
+                    for _ in range(12):
                         event = json.loads(ws.receive_text())
-                        if event["type"] == "response.output_audio.delta":
+                        if event["type"] == "response.created":
+                            saw_created = True
+                        elif event["type"] == "response.output_audio.delta":
                             saw_audio = True
                         elif event["type"] == "response.done":
                             break
-                    assert saw_audio
+                    assert saw_created and saw_audio
         finally:
             stt_config.api_key = original_key
 

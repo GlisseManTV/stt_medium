@@ -65,6 +65,7 @@ Provider Realtime compatible OpenAI Realtime API pour Open WebUI (pipeline V1 : 
 | `REALTIME_TTS_VOICE` | `fr_fr_denise` | Voix XTTS utilisée pour la parole (nom du WAV dans `voices/` ou `TTS_SPEAKER_DIR`). |
 | `REALTIME_TTS_LANGUAGE` | `fr` | Langue de synthèse passante à XTTS (ISO 639-1). |
 | `REALTIME_TOOL_ACK` | `je regarde` | Phrase TTS prononcée immédiatement (« je regarde ») avant l'attente de la réponse du chat OWUI. Chaîne vide = pas d'ack. |
+| `REALTIME_TOOL_RESULT_TIMEOUT_S` | `120` | Timeout d'attente du résultat OWUI (mode `pipeline`) : si aucun `function_call_output` correspondant au tool call en attente n'arrive dans ce délai, l'attente est abandonnée (`response.done` status `failed`, session débloquée). `0` = pas de timeout. |
 | `REALTIME_MAX_TURNS` | `0` | Nombre maximum de tours par session (garde-fou). `0` = illimité. |
 | `REALTIME_SESSION_TIMEOUT_S` | `300` | Timeout d'inactivité (secondes) : la session est fermée sans activité client. |
 | `REALTIME_MODE` | `pipeline` | Mode d'orchestration : `pipeline` (V1, délégation OWUI) ou `direct` (V2, appel LLM Strata direct — OWUI hors de la boucle LLM). **FIGÉ au démarrage** (contrainte Strata : signature de requête constante). |

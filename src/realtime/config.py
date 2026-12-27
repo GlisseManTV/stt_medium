@@ -70,6 +70,12 @@ class RealtimeConfig:
     tts_language: str = os.getenv("REALTIME_TTS_LANGUAGE", "fr")
     # Phrase TTS prononcée immédiatement ("je regarde") avant l'attente du chat.
     tool_ack: str = os.getenv("REALTIME_TOOL_ACK", "je regarde")
+    # Timeout d'attente du résultat OWUI (mode pipeline) : si aucun
+    # ``function_call_output`` correspondant au tool call en attente n'est reçu
+    # dans ce délai, l'attente est abandonnée (response.done status=failed,
+    # session débloquée). 0 ou négatif = pas de timeout.
+    tool_result_timeout_s: float = float(
+        os.getenv("REALTIME_TOOL_RESULT_TIMEOUT_S", "120"))
 
     # Garde-fous de session.
     max_turns: int = int(os.getenv("REALTIME_MAX_TURNS", "0"))  # 0 = illimité

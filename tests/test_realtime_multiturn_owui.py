@@ -122,6 +122,14 @@ class FakeRT:
         self.calls.append("tool_result")
         self.state = RealtimeState.SPEAKING
 
+    def on_tool_result_timeout(self):
+        self.calls.append("tool_result_timeout")
+        self.state = RealtimeState.LISTENING
+
+    def on_generation_abandoned(self, reason):
+        self.calls.append("generation_abandoned")
+        self.state = RealtimeState.LISTENING
+
     def on_first_audio(self):
         self.calls.append("first_audio")
 
@@ -329,7 +337,12 @@ class TestResponseCreateHandling:
         assert "item_1" in session_state["answered_input_item_ids"]
 
     @pytest.mark.asyncio
-    async def test_ignoré_en_mode_pipeline(self, monkeypatch):
+    async def test_absorbé_en_mode_pipeline(self, monkeypatch):
+        """Mode pipeline : le response.create du Bridge n'est pas honoré (le
+        tour VAD/relais est en charge) MAIS il est absorbé par un cycle de vie
+        minimal (response.created → response.done) : sans ça, les drapeaux
+        client responseRequested/activeResponse ne sont jamais libérés et la
+        file de commandes ``bridge.*`` du frontend OWUI reste gelée."""
         monkeypatch.setattr(realtime_config, "mode", "pipeline")
         ws = FakeWS()
         session_state = {
@@ -350,8 +363,10 @@ class TestResponseCreateHandling:
         await routes_module._handle_client_event(
             ws, session_state, _response_create_event("item_1"))
 
+        # Aucun second tour relais ; cycle minimal émis pour débloquer le client.
         assert called == []
-        assert ws.sent == []
+        assert ws.types() == ["response.created", "response.done"]
+        assert ws.sent[-1]["response"]["status"] == "completed"
 
 
 # ---------------------------------------------------------------------------
@@ -699,6 +714,17 @@ class TestPipelineV1Parity:
     direct : response.done systématique, completed_response_ids, garde
     anti-écho armée après le relais et après la synthèse du résultat."""
 
+    @staticmethod
+    def _tool_result_event(call_id="call_1", answer="Paris.", status="completed"):
+        """``conversation.item.create`` au format Bridge OWUI (bridge.result)."""
+        return protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {
+            "item": {
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": json.dumps({"status": status, "answer": answer}),
+            },
+        })
+
     @pytest.mark.asyncio
     async def test_dispatch_turn_pipeline_arme_garde(self, monkeypatch):
         """Après relais tool call, la garde anti-écho est armée (fenêtre fixe)."""
@@ -708,7 +734,7 @@ class TestPipelineV1Parity:
         session_state = {"rt_session": FakeRT(), "pending_audio": b""}
 
         async def fake_relay(websocket, state, transcript):
-            state["pending_tool_result"] = True
+            state["pending_tool_call"] = {"call_id": "call_1", "watchdog": None}
 
         monkeypatch.setattr(
             "src.realtime.tools_relay.relay_transcript_to_owui", fake_relay)
@@ -716,19 +742,19 @@ class TestPipelineV1Parity:
         await routes_module._dispatch_turn(ws, session_state, "salut", "VAD")
 
         assert session_state.get("echo_mute_until", 0) > time.monotonic()
-        assert session_state["pending_tool_result"] is True
+        assert session_state["pending_tool_call"]["call_id"] == "call_1"
 
     @pytest.mark.asyncio
     async def test_resultat_pipeline_done_systematique_et_ids(self, monkeypatch):
-        """Résultat OWUI prononcé → response.done enrichi + id marqué complété
-        + garde anti-écho armée en fin de synthèse."""
+        """Résultat OWUI prononcé → cycle de vie COMPLET (parity direct) +
+        response.done enrichi + id marqué complété + garde anti-écho armée."""
         monkeypatch.setattr(realtime_config, "mode", "pipeline")
         monkeypatch.setattr(realtime_config, "echo_guard_ms", 200)
         ws = FakeWS()
         rt = FakeRT(RealtimeState.SPEAKING)
         session_state = {
             "rt_session": rt,
-            "pending_tool_result": True,
+            "pending_tool_call": {"call_id": "call_1", "watchdog": None},
             "pending_audio": b"",
         }
 
@@ -743,23 +769,33 @@ class TestPipelineV1Parity:
 
         monkeypatch.setattr(routes_module, "speak_text_over_ws", fake_speak)
 
-        event = protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {
-            "item": {"content": [{"type": "text", "text": "Paris."}]},
-        })
-        await routes_module._handle_conversation_item_create(ws, session_state, event)
+        await routes_module._handle_conversation_item_create(
+            ws, session_state, self._tool_result_event())
 
         types = ws.types()
-        # response.done systématiquement émis (terminal).
-        assert "response.done" in types
-        done = next(e for e in ws.sent if e["type"] == "response.done")
-        # Enrichi avec l'output (spec OpenAI Realtime).
+        # Cycle de vie complet dans l'ordre (bug 2 : parity chemin direct).
+        assert types[0] == "response.created"
+        assert ws.sent[0]["response"]["metadata"] == {"call_id": "call_1"}
+        assert types[1] == "response.output_item.added"
+        assert types[2] == "response.content_part.added"
+        assert "response.output_audio.delta" in types
+        assert types[-3:] == [
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.done",
+        ]
+        # response.done systématiquement émis (terminal) et enrichi.
+        done = ws.sent[-1]
         assert done["response"]["status"] == "completed"
         assert done["response"]["output"][0]["content"][0]["transcript"] == "Paris."
         # Le response_id de la réponse est marqué complété (cancel post-done ignoré).
         resp_id = done["response"]["id"]
         assert resp_id in session_state["completed_response_ids"]
+        # L'attente du tool call est consommée (watchdog annulé).
+        assert session_state["pending_tool_call"] is None
         # Garde anti-écho armée en fin de synthèse.
         assert session_state.get("echo_mute_until", 0) > time.monotonic()
+        assert "tool_result" in rt.calls
         assert "turn_complete" in rt.calls
 
     @pytest.mark.asyncio
@@ -771,7 +807,7 @@ class TestPipelineV1Parity:
         ws = FakeWS()
         session_state = {
             "rt_session": FakeRT(RealtimeState.SPEAKING),
-            "pending_tool_result": True,
+            "pending_tool_call": {"call_id": "call_1", "watchdog": None},
         }
 
         async def fake_speak(send_text, text, model_manager, item_id,
@@ -780,10 +816,8 @@ class TestPipelineV1Parity:
 
         monkeypatch.setattr(routes_module, "speak_text_over_ws", fake_speak)
 
-        event = protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {
-            "item": {"content": [{"type": "text", "text": "…"}]},
-        })
-        await routes_module._handle_conversation_item_create(ws, session_state, event)
+        await routes_module._handle_conversation_item_create(
+            ws, session_state, self._tool_result_event(answer="…"))
 
         types = ws.types()
         assert "response.done" in types
@@ -797,7 +831,7 @@ class TestPipelineV1Parity:
         ws = FakeWS()
         session_state = {
             "rt_session": FakeRT(RealtimeState.SPEAKING),
-            "pending_tool_result": True,
+            "pending_tool_call": {"call_id": "call_1", "watchdog": None},
         }
 
         async def broken_speak(*args, **kwargs):
@@ -805,16 +839,95 @@ class TestPipelineV1Parity:
 
         monkeypatch.setattr(routes_module, "speak_text_over_ws", broken_speak)
 
-        event = protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {
-            "item": {"content": [{"type": "text", "text": "Bonjour."}]},
-        })
-        await routes_module._handle_conversation_item_create(ws, session_state, event)
+        await routes_module._handle_conversation_item_create(
+            ws, session_state, self._tool_result_event(answer="Bonjour."))
 
         types = ws.types()
         assert "error" in types
         assert "response.done" in types
         done = next(e for e in ws.sent if e["type"] == "response.done")
         assert done["response"]["status"] == "failed"
+
+    @pytest.mark.asyncio
+    async def test_snapshot_pendant_attente_tool_call_stocké(self, monkeypatch):
+        """Bug 1 (prod) : snapshot de contexte OWUI (chat_context_N) reçu
+        PENDANT l'attente du tool call → stocké silencieusement, JAMAIS
+        synthétisé (l'ancien drapeau pending_tool_result le consommait)."""
+        monkeypatch.setattr(realtime_config, "mode", "pipeline")
+        monkeypatch.setattr(realtime_config, "echo_guard_ms", 0)
+        ws = FakeWS()
+        rt = FakeRT(RealtimeState.GENERATING)
+        session_state = {
+            "rt_session": rt,
+            "pending_tool_call": {"call_id": "call_1", "watchdog": None},
+        }
+
+        async def fail_speak(*args, **kwargs):
+            raise AssertionError("Un snapshot ne doit JAMAIS être synthétisé")
+
+        monkeypatch.setattr(routes_module, "speak_text_over_ws", fail_speak)
+
+        snapshot = protocol.RealtimeEvent(protocol.EV_CONVERSATION_ITEM_CREATE, {
+            "item": {
+                "id": "chat_context_2", "type": "message", "role": "system",
+                "content": [{"type": "input_text",
+                             "text": "Current chat snapshot (replaces the previous snapshot)."}],
+            },
+        })
+        await routes_module._handle_conversation_item_create(ws, session_state, snapshot)
+
+        # Aucun événement émis, aucune synthèse, tool call toujours en attente.
+        assert ws.sent == []
+        assert session_state["pending_tool_call"]["call_id"] == "call_1"
+        assert "Current chat snapshot" in session_state["chat_context_snapshot"]
+        assert "tool_result" not in rt.calls
+
+    @pytest.mark.asyncio
+    async def test_tool_result_call_id_inconnu_ignoré(self, monkeypatch):
+        """Un function_call_output dont le call_id ne correspond pas au tool
+        call en attente (résultat périmé) est ignoré — pas de synthèse."""
+        monkeypatch.setattr(realtime_config, "mode", "pipeline")
+        ws = FakeWS()
+        session_state = {
+            "rt_session": FakeRT(RealtimeState.GENERATING),
+            "pending_tool_call": {"call_id": "call_1", "watchdog": None},
+        }
+
+        async def fail_speak(*args, **kwargs):
+            raise AssertionError("Un résultat au call_id inconnu ne doit pas être prononcé")
+
+        monkeypatch.setattr(routes_module, "speak_text_over_ws", fail_speak)
+
+        await routes_module._handle_conversation_item_create(
+            ws, session_state, self._tool_result_event(call_id="call_AUTRE"))
+
+        assert ws.sent == []
+        assert session_state["pending_tool_call"]["call_id"] == "call_1"
+
+    @pytest.mark.asyncio
+    async def test_tool_result_status_failed_sans_synthese(self, monkeypatch):
+        """Résultat OWUI status=failed (chat en échec) : rien à prononcer,
+        tour clos proprement (retour à l'écoute)."""
+        monkeypatch.setattr(realtime_config, "mode", "pipeline")
+        ws = FakeWS()
+        rt = FakeRT(RealtimeState.GENERATING)
+        session_state = {
+            "rt_session": rt,
+            "pending_tool_call": {"call_id": "call_1", "watchdog": None},
+        }
+
+        async def fail_speak(*args, **kwargs):
+            raise AssertionError("Un résultat failed ne doit pas être synthétisé")
+
+        monkeypatch.setattr(routes_module, "speak_text_over_ws", fail_speak)
+
+        await routes_module._handle_conversation_item_create(
+            ws, session_state,
+            self._tool_result_event(status="failed", answer=""))
+
+        assert ws.sent == []
+        assert session_state["pending_tool_call"] is None
+        assert "generation_abandoned" in rt.calls
 
     @pytest.mark.asyncio
     async def test_cancel_post_done_pipeline_ignoré(self):

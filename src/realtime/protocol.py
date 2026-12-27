@@ -209,11 +209,24 @@ def transcription_completed_event(item_id: str, transcript: str) -> RealtimeEven
     })
 
 
-def response_created_event(response_id: str) -> RealtimeEvent:
-    """``response.created`` — début d'un tour de réponse."""
-    return RealtimeEvent(EV_RESPONSE_CREATED, {
-        "response": {"id": response_id, "object": "realtime.response", "status": "in_progress"},
-    })
+def response_created_event(response_id: str,
+                           metadata: Optional[Dict[str, Any]] = None) -> RealtimeEvent:
+    """``response.created`` — début d'un tour de réponse.
+
+    ``metadata`` : métadonnées du tour (ex. ``{"input_item_id": ...}`` pour un
+    tool call — le Bridge OWUI l'exige pour relier l'appel d'outil à l'input
+    transcrit, ou ``{"call_id": ...}`` pour la réponse prononcée). Rejouées
+    telles quelles par le client (``this.responses.set(id, {...event.response})``
+    côté ``src/lib/utils/realtime.ts``).
+    """
+    response: Dict[str, Any] = {
+        "id": response_id,
+        "object": "realtime.response",
+        "status": "in_progress",
+    }
+    if metadata:
+        response["metadata"] = metadata
+    return RealtimeEvent(EV_RESPONSE_CREATED, {"response": response})
 
 
 def response_output_item_added_event(response_id: str, item_id: str) -> RealtimeEvent:
@@ -313,6 +326,59 @@ def function_call_args_done_event(call_id: str, name: str, arguments: str,
         "output_index": 0,
         "name": name,
         "arguments": arguments,
+    })
+
+
+def function_call_item_added_event(response_id: str, item_id: str,
+                                   call_id: str, name: str) -> RealtimeEvent:
+    """``response.output_item.added`` — début d'un item ``function_call``.
+
+    Le Bridge OWUI (``CallProtocol.observe``) et le frontend ne déclenchent la
+    délégation du chat QUE via ``response.output_item.done`` sur un item
+    ``function_call`` complet — cet événement ouvre le cycle de vie de l'item
+    (spec OpenAI Realtime API).
+    """
+    return RealtimeEvent(EV_RESPONSE_OUTPUT_ITEM_ADDED, {
+        "response_id": response_id,
+        "item_id": item_id,
+        "output_index": 0,
+        "item": {
+            "id": item_id,
+            "type": "function_call",
+            "role": "assistant",
+            "call_id": call_id,
+            "name": name,
+            "arguments": "",
+            "status": "in_progress",
+        },
+    })
+
+
+def function_call_item_done_event(response_id: str, item_id: str,
+                                  call_id: str, name: str,
+                                  arguments: str) -> RealtimeEvent:
+    """``response.output_item.done`` — item ``function_call`` COMPLET (status=completed).
+
+    Événement déclencheur de la délégation OWUI : le frontend
+    (``src/lib/utils/realtime.ts``) n'execute le chat que sur cet événement
+    (``item.type === 'function_call' && item.status === 'completed'``), et le
+    backend (``CallProtocol.observe``) valide que ``arguments`` est un objet
+    JSON dont les clés sont EXACTEMENT ``{"request"}`` — sinon la connexion
+    Bridge est fermée (``Invalid voice function arguments``).
+    """
+    return RealtimeEvent(EV_RESPONSE_OUTPUT_ITEM_DONE, {
+        "response_id": response_id,
+        "item_id": item_id,
+        "output_index": 0,
+        "item": {
+            "id": item_id,
+            "type": "function_call",
+            "role": "assistant",
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments,
+            "status": "completed",
+        },
     })
 
 
