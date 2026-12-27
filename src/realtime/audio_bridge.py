@@ -28,8 +28,15 @@ from . import protocol
 
 logger = logging.getLogger(__name__)
 
-# Rate flag soxr : qualité haute (default), sans changement de tempo.
-_SOXR_QUALITY = "very_high"
+# Rate flag soxr : VHQ (very high quality), sans changement de tempo.
+# IMPORTANT : soxr-python n'accepte QUE "QQ", "LQ", "MQ", "HQ", "VHQ"
+# (ou les constantes entières correspondantes). Toute autre chaîne
+# (ex. "very_high") lève une exception à CHAQUE appel.
+_SOXR_QUALITY = "VHQ"
+
+# Un seul warning de fallback est journalisé par processus (pas un par
+# chunk audio — sinon des centaines de warnings identiques en prod).
+_soxr_failure_logged = False
 
 
 def _has_soxr() -> bool:
@@ -86,13 +93,21 @@ def resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
     floats = _pcm16_to_float(pcm)
 
     if _has_soxr():
+        global _soxr_failure_logged
         try:
             import soxr
 
             floats = soxr.resample(floats, src_rate, dst_rate, quality=_SOXR_QUALITY)
             return _float_to_pcm16(floats)
         except Exception as e:  # soxr présent mais en échec : fallback numpy
-            logger.warning("[REALTIME] soxr en échec (%s) — fallback linéaire numpy", e)
+            if not _soxr_failure_logged:
+                _soxr_failure_logged = True
+                logger.warning(
+                    "[REALTIME] soxr en échec (%s) — fallback linéaire numpy "
+                    "(avertissement journalisé une seule fois)", e,
+                )
+            else:
+                logger.debug("[REALTIME] soxr en échec (%s) — fallback numpy", e)
 
     return _float_to_pcm16(_linear_resample(floats, src_rate, dst_rate))
 

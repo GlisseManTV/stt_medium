@@ -64,6 +64,15 @@ class TestResample:
         n_out = len(out) // 2
         assert abs(n_out - 3200) <= 2  # 200 ms à 16 kHz
 
+    def test_soxr_quality_valide(self):
+        """La quality passée à soxr doit être une valeur acceptée par soxr.
+
+        soxr-python n'accepte QUE "QQ", "LQ", "MQ", "HQ", "VHQ" (ou leurs
+        constantes entières) — toute autre chaîne (ex. "very_high") lève une
+        exception à CHAQUE appel (bug prod : hundreds de warnings).
+        """
+        assert audio_bridge._SOXR_QUALITY in ("QQ", "LQ", "MQ", "HQ", "VHQ")
+
     def test_soxr_path_used_when_available(self, monkeypatch):
         """Avec ``soxr`` installé, sa fonction ``resample`` est appelée."""
         called = {}
@@ -81,6 +90,8 @@ class TestResample:
         resample_24k_to_16k(pcm)
         assert called.get("src") == 24000
         assert called.get("dst") == 16000
+        # La qualité transmise est celle du module (valide pour soxr).
+        assert called.get("quality") == audio_bridge._SOXR_QUALITY
 
     def test_soxr_failure_falls_back_to_numpy(self, monkeypatch):
         """``soxr`` présent mais en échec : fallback numpy sans erreur."""
@@ -93,6 +104,33 @@ class TestResample:
         pcm = _pcm_ms(100, rate=24000)
         out = resample_24k_to_16k(pcm)
         assert len(out) > 0
+
+    def test_soxr_failure_warning_logged_once(self, monkeypatch, caplog):
+        """Échec soxr : UN SEUL warning (pas un par chunk), puis DEBUG."""
+        import logging
+
+        fake_soxr = SimpleNamespace(
+            resample=lambda *a, **k: (_ for _ in ()).throw(
+                RuntimeError("Quality must be one of [QQ, LQ, MQ, HQ, VHQ]")
+            )
+        )
+        monkeypatch.setitem(sys.modules, "soxr", fake_soxr)
+        monkeypatch.setattr(audio_bridge, "_has_soxr", lambda: True)
+        # Repart d'un état "non journalisé" pour ce test.
+        monkeypatch.setattr(audio_bridge, "_soxr_failure_logged", False)
+
+        caplog.set_level(logging.DEBUG, logger="src.realtime.audio_bridge")
+        pcm = _pcm_ms(50, rate=24000)
+        for _ in range(5):
+            # Le fallback numpy produit du PCM à chaque appel...
+            assert resample_24k_to_16k(pcm)
+        # ...mais le warning n'est journalisé qu'une seule fois.
+        warnings = [
+            record for record in caplog.records
+            if record.levelno >= logging.WARNING
+            and "soxr en échec" in record.getMessage()
+        ]
+        assert len(warnings) == 1
 
 
 # ---------------------------------------------------------------------------
