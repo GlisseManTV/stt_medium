@@ -48,6 +48,9 @@ EV_INPUT_AUDIO_CLEARED = "input_audio_buffer.cleared"
 EV_TRANSCRIPTION_COMPLETED = "conversation.item.input_audio_transcription.completed"
 EV_RESPONSE_CREATED = "response.created"
 EV_RESPONSE_OUTPUT_ITEM_ADDED = "response.output_item.added"
+EV_RESPONSE_CONTENT_PART_ADDED = "response.content_part.added"
+EV_RESPONSE_CONTENT_PART_DONE = "response.content_part.done"
+EV_RESPONSE_OUTPUT_ITEM_DONE = "response.output_item.done"
 EV_FUNCTION_CALL_ARGS_DONE = "response.function_call_arguments.done"
 # Noms CANONIQUES de l'API Realtime OpenAI (révision 2025) pour le flux audio
 # de sortie. OWUI (architecture « Bridge » >= 0.12, voir
@@ -78,7 +81,9 @@ KNOWN_EVENT_TYPES = frozenset({
     EV_RESPONSE_CANCEL, EV_SESSION_CREATED, EV_SESSION_UPDATED,
     EV_SPEECH_STARTED, EV_SPEECH_STOPPED, EV_INPUT_AUDIO_COMMITTED,
     EV_INPUT_AUDIO_CLEARED, EV_TRANSCRIPTION_COMPLETED, EV_RESPONSE_CREATED,
-    EV_RESPONSE_OUTPUT_ITEM_ADDED, EV_FUNCTION_CALL_ARGS_DONE,
+    EV_RESPONSE_OUTPUT_ITEM_ADDED, EV_RESPONSE_CONTENT_PART_ADDED,
+    EV_RESPONSE_CONTENT_PART_DONE, EV_RESPONSE_OUTPUT_ITEM_DONE,
+    EV_FUNCTION_CALL_ARGS_DONE,
     EV_AUDIO_TRANSCRIPT_DELTA, EV_AUDIO_TRANSCRIPT_DONE, EV_AUDIO_DELTA,
     EV_AUDIO_DONE, EV_RESPONSE_DONE, EV_ERROR,
     EV_AUDIO_TRANSCRIPT_DELTA_LEGACY, EV_AUDIO_TRANSCRIPT_DONE_LEGACY,
@@ -204,6 +209,87 @@ def response_created_event(response_id: str) -> RealtimeEvent:
     })
 
 
+def response_output_item_added_event(response_id: str, item_id: str) -> RealtimeEvent:
+    """``response.output_item.added`` — signale le début d'un nouvel item de sortie.
+
+    OWUI (Bridge >= 0.12) utilise cet événement pour allouer un buffer audio
+    dédié à chaque réponse. Son absence provoque la perte silencieuse de l'audio
+    à partir du 2e tour dans une même session (bug prod).
+    """
+    return RealtimeEvent(EV_RESPONSE_OUTPUT_ITEM_ADDED, {
+        "response_id": response_id,
+        "item_id": item_id,
+        "output_index": 0,
+        "item": {
+            "id": item_id,
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+        },
+    })
+
+
+def response_content_part_added_event(response_id: str, item_id: str,
+                                      content_index: int = 0) -> RealtimeEvent:
+    """``response.content_part.added`` — signale le début d'une part de contenu audio.
+
+    Prépare le player audio côté OWUI pour recevoir les deltas de cette réponse.
+    """
+    return RealtimeEvent(EV_RESPONSE_CONTENT_PART_ADDED, {
+        "response_id": response_id,
+        "item_id": item_id,
+        "output_index": 0,
+        "content_index": content_index,
+        "part": {
+            "type": "audio",
+        },
+    })
+
+
+def response_content_part_done_event(response_id: str, item_id: str,
+                                     transcript: str,
+                                     content_index: int = 0) -> RealtimeEvent:
+    """``response.content_part.done`` — fin d'une part de contenu audio.
+
+    Informe OWUI que le flux audio de cette part est complet.
+    """
+    return RealtimeEvent(EV_RESPONSE_CONTENT_PART_DONE, {
+        "response_id": response_id,
+        "item_id": item_id,
+        "output_index": 0,
+        "content_index": content_index,
+        "part": {
+            "type": "audio",
+            "transcript": transcript,
+        },
+    })
+
+
+def response_output_item_done_event(response_id: str, item_id: str,
+                                    transcript: str) -> RealtimeEvent:
+    """``response.output_item.done`` — finalise un item de sortie complet.
+
+    Dernier événement du cycle de vie d'un item : OWUI peut alors réinitialiser
+    son état interne et être prêt pour le tour suivant.
+    """
+    return RealtimeEvent(EV_RESPONSE_OUTPUT_ITEM_DONE, {
+        "response_id": response_id,
+        "item_id": item_id,
+        "output_index": 0,
+        "item": {
+            "id": item_id,
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "audio",
+                    "transcript": transcript,
+                },
+            ],
+        },
+    })
+
+
 def function_call_args_done_event(call_id: str, name: str, arguments: str,
                                   item_id: Optional[str] = None,
                                   response_id: Optional[str] = None) -> RealtimeEvent:
@@ -270,12 +356,34 @@ def audio_done_event(item_id: Optional[str] = None,
     })
 
 
-def response_done_event(response_id: Optional[str] = None) -> RealtimeEvent:
-    """``response.done`` — fin d'un tour de réponse complet."""
-    return RealtimeEvent(EV_RESPONSE_DONE, {
-        "response": {"id": response_id or new_id("resp"), "object": "realtime.response",
-                     "status": "completed"},
-    })
+def response_done_event(response_id: Optional[str] = None,
+                        item_id: Optional[str] = None,
+                        transcript: Optional[str] = None) -> RealtimeEvent:
+    """``response.done`` — fin d'un tour de réponse complet.
+
+    Inclut le tableau ``output`` avec l'item et le transcript complet, comme
+    l'exige la spec OpenAI Realtime API. OWUI l'utilise pour valider que la
+    réponse est bien terminée et réinitialiser son player audio.
+    """
+    resp_id = response_id or new_id("resp")
+    response_obj: Dict[str, Any] = {
+        "id": resp_id,
+        "object": "realtime.response",
+        "status": "completed",
+    }
+    # Inclure l'output si un item_id/transcript est fourni (spec OpenAI).
+    if item_id is not None and transcript is not None:
+        response_obj["output"] = [
+            {
+                "id": item_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "audio", "transcript": transcript},
+                ],
+            },
+        ]
+    return RealtimeEvent(EV_RESPONSE_DONE, {"response": response_obj})
 
 
 def error_event(message: str, error_type: str = "server_error",

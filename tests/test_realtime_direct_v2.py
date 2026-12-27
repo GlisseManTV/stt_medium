@@ -652,6 +652,260 @@ class TestDirectModeTurn:
 
 
 # ---------------------------------------------------------------------------
+# Cycle de vie complet des événements (bug prod : 2e tour sans audio côté OWUI)
+# ---------------------------------------------------------------------------
+
+class TestDirectModeEventLifecycle:
+    """Vérifie la séquence complète d'événements par tour (spec OpenAI Realtime).
+
+    Bug prod : OWUI (Bridge >= 0.12) n'allouait un buffer audio qu'à recevoir
+    ``response.output_item.added`` + ``response.content_part.added``. Sans ces
+    événements, le 1er tour passait (état frais) mais les suivants étaient
+    silencieusement ignorés côté client.
+    """
+
+    @pytest.mark.asyncio
+    async def test_sequence_cycle_vie_complet_tour_unique(self, fake_llm, fake_tts,
+                                                           direct_config):
+        """Un tour complet émet la séquence lifecycle dans l'ordre requis."""
+        from src.realtime import direct_mode
+
+        direct_config.split_min_chars = 5
+        fake_llm.scenarios[:] = [[
+            _content_chunk("Bonjour, comment ça va ?"),
+            _done_chunk(),
+        ]]
+
+        ws = FakeWebSocket()
+        session_state = {}
+        await direct_mode.run_direct_turn(ws, session_state, "Salut")
+
+        types = ws.types()
+        # Séquence attendue (ordre strict des événements de structure) :
+        assert types[0] == "response.created"
+        assert types[1] == "response.output_item.added"
+        assert types[2] == "response.content_part.added"
+        # Les deltas sont entre content_part.added et content_part.done
+        assert protocol.EV_AUDIO_TRANSCRIPT_DELTA in types
+        assert protocol.EV_AUDIO_DELTA in types
+        # Fermeture du cycle de vie
+        assert protocol.EV_AUDIO_TRANSCRIPT_DONE in types
+        assert protocol.EV_AUDIO_DONE in types
+        assert "response.content_part.done" in types
+        assert "response.output_item.done" in types
+        assert types[-1] == "response.done"
+
+        # Ordre exact des événements de structure (hors deltas)
+        structure = [t for t in types if t in (
+            "response.created",
+            "response.output_item.added",
+            "response.content_part.added",
+            protocol.EV_AUDIO_TRANSCRIPT_DONE,
+            protocol.EV_AUDIO_DONE,
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.done",
+        )]
+        assert structure == [
+            "response.created",
+            "response.output_item.added",
+            "response.content_part.added",
+            protocol.EV_AUDIO_TRANSCRIPT_DONE,
+            protocol.EV_AUDIO_DONE,
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.done",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_response_done_inclut_output_array(self, fake_llm, fake_tts,
+                                                      direct_config):
+        """``response.done`` contient le tableau ``output`` avec le transcript."""
+        from src.realtime import direct_mode
+
+        direct_config.split_min_chars = 5
+        fake_llm.scenarios[:] = [[
+            _content_chunk("Tout va bien merci."),
+            _done_chunk(),
+        ]]
+
+        ws = FakeWebSocket()
+        session_state = {}
+        await direct_mode.run_direct_turn(ws, session_state, "Ça va ?")
+
+        done_event = ws.sent[-1]
+        assert done_event["type"] == "response.done"
+        response = done_event["response"]
+        assert response["status"] == "completed"
+        assert "output" in response
+        output = response["output"]
+        assert len(output) == 1
+        item = output[0]
+        assert item["type"] == "message"
+        assert item["role"] == "assistant"
+        assert len(item["content"]) == 1
+        assert item["content"][0]["type"] == "audio"
+        assert "Tout va bien" in item["content"][0]["transcript"]
+
+    @pytest.mark.asyncio
+    async def test_tours_successifs_ids_uniques(self, fake_llm, fake_tts,
+                                                 direct_config):
+        """Chaque tour a des response_id et item_id uniques (pas de réutilisation)."""
+        from src.realtime import direct_mode
+
+        direct_config.split_min_chars = 5
+
+        # Tour 1
+        fake_llm.scenarios[:] = [[
+            _content_chunk("Première réponse."),
+            _done_chunk(),
+        ]]
+        ws = FakeWebSocket()
+        session_state = {}
+        await direct_mode.run_direct_turn(ws, session_state, "Question 1")
+
+        turn1_events = list(ws.sent)
+        turn1_response_ids = {e["response_id"] for e in turn1_events
+                              if "response_id" in e}
+        turn1_item_ids = {e["item_id"] for e in turn1_events
+                          if "item_id" in e}
+        # Le response.created contient l'id dans response.id
+        turn1_resp_created = turn1_events[0]
+        turn1_resp_id = turn1_resp_created["response"]["id"]
+
+        # Tour 2 (même session, même websocket)
+        ws2 = FakeWebSocket()
+        fake_llm.scenarios[:] = [[
+            _content_chunk("Deuxième réponse."),
+            _done_chunk(),
+        ]]
+        await direct_mode.run_direct_turn(ws2, session_state, "Question 2")
+
+        turn2_events = list(ws2.sent)
+        turn2_response_ids = {e["response_id"] for e in turn2_events
+                              if "response_id" in e}
+        turn2_item_ids = {e["item_id"] for e in turn2_events
+                          if "item_id" in e}
+        turn2_resp_created = turn2_events[0]
+        turn2_resp_id = turn2_resp_created["response"]["id"]
+
+        # Les IDs doivent être différents entre les tours
+        assert turn1_resp_id != turn2_resp_id
+        assert turn1_item_ids.isdisjoint(turn2_item_ids)
+        assert turn1_response_ids.isdisjoint(turn2_response_ids)
+
+    @pytest.mark.asyncio
+    async def test_tour2_sequence_complete(self, fake_llm, fake_tts, direct_config):
+        """Le 2e tour émet exactement la même séquence que le 1er (bug prod fix)."""
+        from src.realtime import direct_mode
+
+        direct_config.split_min_chars = 5
+
+        # Tour 1
+        fake_llm.scenarios[:] = [[
+            _content_chunk("Réponse un."),
+            _done_chunk(),
+        ]]
+        ws1 = FakeWebSocket()
+        session_state = {}
+        await direct_mode.run_direct_turn(ws1, session_state, "Q1")
+
+        # Tour 2
+        fake_llm.scenarios[:] = [[
+            _content_chunk("Réponse deux."),
+            _done_chunk(),
+        ]]
+        ws2 = FakeWebSocket()
+        await direct_mode.run_direct_turn(ws2, session_state, "Q2")
+
+        # Le 2e tour doit avoir la même structure d'événements
+        types2 = ws2.types()
+        assert types2[0] == "response.created"
+        assert types2[1] == "response.output_item.added"
+        assert types2[2] == "response.content_part.added"
+        assert protocol.EV_AUDIO_DELTA in types2
+        assert "response.content_part.done" in types2
+        assert "response.output_item.done" in types2
+        assert types2[-1] == "response.done"
+
+        # Le response.done du tour 2 doit avoir un output avec le bon transcript
+        done2 = ws2.sent[-1]
+        assert done2["response"]["output"][0]["content"][0]["transcript"] == "Réponse deux."
+
+    @pytest.mark.asyncio
+    async def test_tour3_sequence_complete(self, fake_llm, fake_tts, direct_config):
+        """Le 3e tour (et au-delà) émet aussi la séquence complète."""
+        from src.realtime import direct_mode
+
+        direct_config.split_min_chars = 5
+        session_state = {}
+
+        for i in range(3):
+            fake_llm.scenarios[:] = [[
+                _content_chunk(f"Réponse numéro {i + 1}."),
+                _done_chunk(),
+            ]]
+            ws = FakeWebSocket()
+            await direct_mode.run_direct_turn(ws, session_state, f"Question {i + 1}")
+
+            types = ws.types()
+            assert types[0] == "response.created", f"Tour {i+1}: manquant response.created"
+            assert types[1] == "response.output_item.added", f"Tour {i+1}: manquant output_item.added"
+            assert types[2] == "response.content_part.added", f"Tour {i+1}: manquant content_part.added"
+            assert protocol.EV_AUDIO_DELTA in types, f"Tour {i+1}: manquant audio delta"
+            assert "response.content_part.done" in types, f"Tour {i+1}: manquant content_part.done"
+            assert "response.output_item.done" in types, f"Tour {i+1}: manquant output_item.done"
+            assert types[-1] == "response.done", f"Tour {i+1}: manquant response.done"
+
+    @pytest.mark.asyncio
+    async def test_output_item_added_contient_item_message(self, fake_llm, fake_tts,
+                                                            direct_config):
+        """``response.output_item.added`` contient un item de type message/assistant."""
+        from src.realtime import direct_mode
+
+        direct_config.split_min_chars = 5
+        fake_llm.scenarios[:] = [[
+            _content_chunk("Test."),
+            _done_chunk(),
+        ]]
+
+        ws = FakeWebSocket()
+        session_state = {}
+        await direct_mode.run_direct_turn(ws, session_state, "Test")
+
+        # L'événement output_item.added est le 2e émis
+        item_added = ws.sent[1]
+        assert item_added["type"] == "response.output_item.added"
+        assert "item" in item_added
+        assert item_added["item"]["type"] == "message"
+        assert item_added["item"]["role"] == "assistant"
+        assert item_added["item"]["id"] == item_added["item_id"]
+        assert item_added["output_index"] == 0
+
+    @pytest.mark.asyncio
+    async def test_content_part_added_type_audio(self, fake_llm, fake_tts,
+                                                  direct_config):
+        """``response.content_part.added`` déclare part type=audio."""
+        from src.realtime import direct_mode
+
+        direct_config.split_min_chars = 5
+        fake_llm.scenarios[:] = [[
+            _content_chunk("Test audio."),
+            _done_chunk(),
+        ]]
+
+        ws = FakeWebSocket()
+        session_state = {}
+        await direct_mode.run_direct_turn(ws, session_state, "Test")
+
+        part_added = ws.sent[2]
+        assert part_added["type"] == "response.content_part.added"
+        assert part_added["part"]["type"] == "audio"
+        assert part_added["content_index"] == 0
+        assert part_added["output_index"] == 0
+
+
+# ---------------------------------------------------------------------------
 # Snapshots de contexte OWUI (conversation.item.create) — ne doivent JAMAIS
 # être synthétisés en TTS (bug prod : 7 phrases anglaises à chaque connexion).
 # ---------------------------------------------------------------------------

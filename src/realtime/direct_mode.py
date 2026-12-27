@@ -80,6 +80,10 @@ async def run_direct_turn(websocket: Any, session_state: dict,
     item_id = protocol.new_id("item")
     response_id = protocol.new_id("resp")
     await _send(websocket, protocol.response_created_event(response_id))
+    # Cycle de vie complet requis par OWUI Bridge >= 0.12 : sans ces événements,
+    # le client n'alloue pas de buffer audio pour les tours suivants (bug prod).
+    await _send(websocket, protocol.response_output_item_added_event(response_id, item_id))
+    await _send(websocket, protocol.response_content_part_added_event(response_id, item_id))
 
     splitter = SentenceSplitter(
         min_chars=realtime_config.split_min_chars,
@@ -143,7 +147,15 @@ async def run_direct_turn(websocket: Any, session_state: dict,
             full_text, item_id=item_id, response_id=response_id))
         await _send(websocket, protocol.audio_done_event(
             item_id=item_id, response_id=response_id))
-    await _send(websocket, protocol.response_done_event(response_id))
+        # Fermeture du cycle de vie de l'item (spec OpenAI Realtime API) :
+        # content_part.done → output_item.done → response.done avec output.
+        await _send(websocket, protocol.response_content_part_done_event(
+            response_id, item_id, full_text))
+        await _send(websocket, protocol.response_output_item_done_event(
+            response_id, item_id, full_text))
+    await _send(websocket, protocol.response_done_event(
+        response_id, item_id=item_id,
+        transcript=full_text if spoken_text else None))
 
     # Journal de vérification prod : le client OWUI Bridge ne traite que les
     # noms canoniques response.output_audio.* (cf. constantes protocol.py).

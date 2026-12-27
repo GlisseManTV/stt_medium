@@ -691,18 +691,46 @@ WebSocket endpoint implementing a subset of the OpenAI Realtime API, designed as
 - On success the server sends `session.created`; on rejection it sends an `error` event then closes the connection (code 1008).
 - **Audio format (both directions)**: PCM 16-bit / **24 kHz** / mono, base64-encoded.
 
-### Turn flow (V1 pipeline)
+### Turn flow
 
 ```
 IDLE → LISTENING → CAPTURING → (600 ms silence) → TRANSCRIBING → GENERATING → SPEAKING → LISTENING
 ```
 
+#### V2 direct mode (`REALTIME_MODE=direct`)
+
 1. User speaks → `input_audio_buffer.speech_started` (Silero VAD).
 2. Silence (600 ms, `REALTIME_VAD_SILENCE_MS`) → `input_audio_buffer.speech_stopped`.
 3. Whisper (shared model) → `conversation.item.input_audio_transcription.completed` (OWUI adds the message to the chat).
-4. A short TTS ack is pronounced immediately (`REALTIME_TOOL_ACK`, default « je regarde »): `response.audio_transcript.delta` + `response.audio.delta` chunks.
+4. Server calls Strata LLM directly (streaming SSE) → sentences split incrementally.
+5. Each sentence: XTTS (shared model) → `response.output_audio.delta` (PCM 24 kHz base64, ~100 ms chunks).
+6. Turn ends with the full lifecycle sequence (see below).
+
+#### V1 pipeline mode (`REALTIME_MODE=pipeline`)
+
+1. Steps 1–3 identical.
+4. A short TTS ack is pronounced immediately (`REALTIME_TOOL_ACK`, default « je regarde »): `response.output_audio_transcript.delta` + `response.output_audio.delta` chunks.
 5. `response.function_call_arguments.done` with the tool `generate_chat_completion` (arguments = `{"prompt": "<transcript>"}`) — OWUI runs the chat model with its tools.
-6. OWUI returns the result via `conversation.item.create` → the text is split into sentences → XTTS (shared model) → `response.audio.delta` (PCM 24 kHz base64, ~100 ms chunks) → `response.audio.done` → `response.done`.
+6. OWUI returns the result via `conversation.item.create` → the text is split into sentences → XTTS (shared model) → `response.output_audio.delta` (PCM 24 kHz base64, ~100 ms chunks) → `response.output_audio.done` → `response.done`.
+
+### Response event lifecycle (per turn)
+
+Each response turn emits the following event sequence (OpenAI Realtime API compliant, required by OWUI Bridge ≥ 0.12):
+
+```
+response.created                          ← start of turn (unique response_id)
+response.output_item.added                ← allocates output buffer (unique item_id)
+response.content_part.added               ← prepares audio player (type: "audio")
+response.output_audio_transcript.delta    ← streamed text (one per sentence)
+response.output_audio.delta               ← PCM 24 kHz base64 chunks (many)
+response.output_audio_transcript.done     ← full transcript
+response.output_audio.done                ← audio stream complete
+response.content_part.done                ← closes audio content part
+response.output_item.done                 ← finalizes output item
+response.done                             ← end of turn (includes output array)
+```
+
+> **Important**: All IDs (`response_id`, `item_id`) are unique per turn. OWUI uses `response.output_item.added` to allocate an audio buffer for each response — without it, audio from subsequent turns is silently discarded.
 
 ### Events (subset)
 
@@ -715,10 +743,15 @@ IDLE → LISTENING → CAPTURING → (600 ms silence) → TRANSCRIBING → GENER
 | server → client | `session.created` / `session.updated` | Session lifecycle |
 | server → client | `input_audio_buffer.speech_started` / `speech_stopped` / `committed` / `cleared` | VAD + buffer |
 | server → client | `conversation.item.input_audio_transcription.completed` | Whisper transcript |
-| server → client | `response.function_call_arguments.done` | Tool call `generate_chat_completion` |
-| server → client | `response.audio_transcript.delta` / `.done` | Spoken text (displayed by OWUI) |
-| server → client | `response.audio.delta` / `.done` | PCM 24 kHz base64 chunks |
-| server → client | `response.done` | End of turn |
+| server → client | `response.created` | Start of a response turn |
+| server → client | `response.output_item.added` | New output item (allocates audio buffer) |
+| server → client | `response.content_part.added` | Audio content part started |
+| server → client | `response.function_call_arguments.done` | Tool call `generate_chat_completion` (V1) |
+| server → client | `response.output_audio_transcript.delta` / `.done` | Spoken text (displayed by OWUI) |
+| server → client | `response.output_audio.delta` / `.done` | PCM 24 kHz base64 chunks |
+| server → client | `response.content_part.done` | Audio content part complete |
+| server → client | `response.output_item.done` | Output item finalized |
+| server → client | `response.done` | End of turn (includes `output` array) |
 | server → client | `error` | OpenAI-shaped errors (auth, transcription, TTS...) |
 
 ### Session safeguards

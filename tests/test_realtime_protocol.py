@@ -135,6 +135,83 @@ class TestServerEventConstructors:
         assert audio_done["type"] == "response.output_audio.done"
 
 
+class TestLifecycleEventConstructors:
+    """Constructeurs des événements de cycle de vie (bug prod : 2e tour muet)."""
+
+    def test_response_output_item_added_event(self):
+        event = protocol.response_output_item_added_event("resp_1", "item_1")
+        data = json.loads(event.to_json())
+        assert data["type"] == "response.output_item.added"
+        assert data["response_id"] == "resp_1"
+        assert data["item_id"] == "item_1"
+        assert data["output_index"] == 0
+        assert data["item"]["id"] == "item_1"
+        assert data["item"]["type"] == "message"
+        assert data["item"]["role"] == "assistant"
+        assert data["item"]["content"] == []
+
+    def test_response_content_part_added_event(self):
+        event = protocol.response_content_part_added_event("resp_1", "item_1")
+        data = json.loads(event.to_json())
+        assert data["type"] == "response.content_part.added"
+        assert data["response_id"] == "resp_1"
+        assert data["item_id"] == "item_1"
+        assert data["output_index"] == 0
+        assert data["content_index"] == 0
+        assert data["part"]["type"] == "audio"
+
+    def test_response_content_part_done_event(self):
+        event = protocol.response_content_part_done_event(
+            "resp_1", "item_1", "Bonjour le monde")
+        data = json.loads(event.to_json())
+        assert data["type"] == "response.content_part.done"
+        assert data["response_id"] == "resp_1"
+        assert data["item_id"] == "item_1"
+        assert data["part"]["type"] == "audio"
+        assert data["part"]["transcript"] == "Bonjour le monde"
+
+    def test_response_output_item_done_event(self):
+        event = protocol.response_output_item_done_event(
+            "resp_1", "item_1", "Salut !")
+        data = json.loads(event.to_json())
+        assert data["type"] == "response.output_item.done"
+        assert data["response_id"] == "resp_1"
+        assert data["item_id"] == "item_1"
+        assert data["output_index"] == 0
+        assert data["item"]["id"] == "item_1"
+        assert data["item"]["type"] == "message"
+        assert data["item"]["role"] == "assistant"
+        assert len(data["item"]["content"]) == 1
+        assert data["item"]["content"][0]["type"] == "audio"
+        assert data["item"]["content"][0]["transcript"] == "Salut !"
+
+    def test_response_done_with_output(self):
+        """response.done enrichi avec output (spec OpenAI Realtime)."""
+        event = protocol.response_done_event(
+            "resp_1", item_id="item_1", transcript="Réponse complète.")
+        data = json.loads(event.to_json())
+        assert data["type"] == "response.done"
+        response = data["response"]
+        assert response["id"] == "resp_1"
+        assert response["status"] == "completed"
+        assert "output" in response
+        output = response["output"]
+        assert len(output) == 1
+        assert output[0]["id"] == "item_1"
+        assert output[0]["type"] == "message"
+        assert output[0]["content"][0]["transcript"] == "Réponse complète."
+
+    def test_response_done_without_output_backward_compat(self):
+        """response.done sans item_id/transcript : format legacy conservé."""
+        event = protocol.response_done_event("resp_2")
+        data = json.loads(event.to_json())
+        assert data["type"] == "response.done"
+        assert data["response"]["id"] == "resp_2"
+        assert data["response"]["status"] == "completed"
+        # Pas d'output si pas d'item_id/transcript (rétrocompatibilité V1).
+        assert "output" not in data["response"]
+
+
 class TestKnownEventTypes:
     """Couverture des noms d'événements du sous-ensemble Realtime."""
 
@@ -158,6 +235,9 @@ class TestKnownEventTypes:
             "conversation.item.input_audio_transcription.completed",
             "response.created",
             "response.output_item.added",
+            "response.content_part.added",
+            "response.content_part.done",
+            "response.output_item.done",
             "response.function_call_arguments.done",
             "response.output_audio_transcript.delta",
             "response.output_audio_transcript.done",
