@@ -10,7 +10,7 @@ Flux d'un tour::
       → history.add_user + build() (budget FIGÉ, contrainte Strata)
       → StrataLLMClient.stream_chat(messages)  [SSE, reasoning filtré]
       → tokens "content" → SentenceSplitter
-          → phrase complète → ack éventuel → XTTS → response.audio.delta
+          → phrase complète → ack éventuel → XTTS → response.output_audio.delta
           → tool_calls → tools.execute_tool → history.add_tool_result
                         → relance du LLM (max REALTIME_LLM_MAX_TOOL_ROUNDS)
       → flush() → dernières phrases → response.done
@@ -144,6 +144,14 @@ async def run_direct_turn(websocket: Any, session_state: dict,
         await _send(websocket, protocol.audio_done_event(
             item_id=item_id, response_id=response_id))
     await _send(websocket, protocol.response_done_event(response_id))
+
+    # Journal de vérification prod : le client OWUI Bridge ne traite que les
+    # noms canoniques response.output_audio.* (cf. constantes protocol.py).
+    logger.info(
+        "[REALTIME] Tour direct terminé — %d phrase(s) prononcée(s), "
+        "flux audio émis via %s",
+        len(spoken_text), protocol.EV_AUDIO_DELTA,
+    )
 
     if rt is not None:
         rt.on_turn_complete()

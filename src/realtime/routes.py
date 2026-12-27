@@ -11,7 +11,7 @@ Deux modes d'orchestration (``REALTIME_MODE``, FIGÉ au démarrage) :
 - ``pipeline`` (V1) : VAD Silero → Whisper partagé (resample 24k→16k) → tool
   call ``generate_chat_completion`` (OWUI exécute le chat avec ses outils)
   → résultat reçu via ``conversation.item.create`` → phrases → XTTS partagé
-  → ``response.audio.delta`` PCM 24 kHz mono base64.
+  → ``response.output_audio.delta`` PCM 24 kHz mono base64.
 - ``direct`` (V2) : le serveur appelle l'infra LLM Strata directement
   (streaming SSE, voir :mod:`src.realtime.direct_mode`) : phrases prononcées
   au fil de l'eau, outils (web_search) exécutés côté serveur. OWUI redevient
@@ -541,7 +541,7 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
     first_audio_marked = {"done": False}
 
     async def send_text_tracked(payload: str) -> None:
-        if not first_audio_marked["done"] and '"response.audio.delta"' in payload:
+        if not first_audio_marked["done"] and '"response.output_audio.delta"' in payload:
             first_audio_marked["done"] = True
             if rt is not None:
                 rt.on_first_audio()
@@ -549,8 +549,8 @@ async def _handle_conversation_item_create(websocket: WebSocket, session_state: 
 
     try:
         # File XTTS partagée : split en phrases → synthèse unitaire →
-        # response.audio.delta PCM 24 kHz base64 (chunks 100 ms) +
-        # response.audio_transcript.delta par phrase.
+        # response.output_audio.delta PCM 24 kHz base64 (chunks 100 ms) +
+        # response.output_audio_transcript.delta par phrase.
         spoken = await speak_text_over_ws(
             send_text_tracked,
             text,

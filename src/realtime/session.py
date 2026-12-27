@@ -207,7 +207,7 @@ class RealtimeSession:
         self._transition(RealtimeState.SPEAKING)
 
     def on_first_audio(self) -> None:
-        """Premier chunk ``response.audio.delta`` envoyé — horodate."""
+        """Premier chunk ``response.output_audio.delta`` envoyé — horodate."""
         self._current_turn.mark("t_first_audio")
 
     def on_turn_complete(self) -> None:

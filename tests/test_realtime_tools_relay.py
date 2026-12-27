@@ -119,8 +119,8 @@ class TestSendAudioPcm:
         ws = FakeWebSocket()
         await send_audio_pcm(ws.send_text, pcm, "item_1", "resp_1")
 
-        deltas = [e for e in ws.sent if e["type"] == "response.audio.delta"]
-        dones = [e for e in ws.sent if e["type"] == "response.audio.done"]
+        deltas = [e for e in ws.sent if e["type"] == "response.output_audio.delta"]
+        dones = [e for e in ws.sent if e["type"] == "response.output_audio.done"]
         assert len(deltas) == 3
         assert len(dones) == 1
         # Les chunks reconstitués = PCM d'origine.
@@ -134,7 +134,7 @@ class TestSendAudioPcm:
         pcm = b"\x01" * (AUDIO_CHUNK_BYTES_24K * 5)
         ws = FakeWebSocket()
         await send_audio_pcm(ws.send_text, pcm, "i", "r")
-        deltas = [e for e in ws.sent if e["type"] == "response.audio.delta"]
+        deltas = [e for e in ws.sent if e["type"] == "response.output_audio.delta"]
         for delta in deltas:
             n_bytes = len(base64.b64decode(delta["delta"]))
             assert 0 < n_bytes <= AUDIO_CHUNK_BYTES_24K
@@ -181,10 +181,10 @@ class TestSpeakAck:
         assert emitted is True
 
         types = ws.types()
-        assert types[0] == "response.audio_transcript.delta"
+        assert types[0] == "response.output_audio_transcript.delta"
         assert ws.sent[0]["delta"] == "je regarde"
-        assert "response.audio.delta" in types
-        assert types[-1] == "response.audio.done"
+        assert "response.output_audio.delta" in types
+        assert types[-1] == "response.output_audio.done"
 
     @pytest.mark.asyncio
     async def test_ack_empty_config_skips(self, monkeypatch):
@@ -220,8 +220,8 @@ class TestRelayTranscript:
 
         types = ws.types()
         # 1) ack : transcript delta + audio delta + audio done
-        assert types[0] == "response.audio_transcript.delta"
-        assert "response.audio.done" in types
+        assert types[0] == "response.output_audio_transcript.delta"
+        assert "response.output_audio.done" in types
         # 2) tool call en dernier.
         assert types[-1] == "response.function_call_arguments.done"
         assert json.loads(ws.sent[-1]["arguments"]) == {"prompt": "bonjour ?"}
@@ -407,12 +407,12 @@ class TestToolsRelayWsIntegration:
 
                 # 3) Ack « je regarde » prononcé (transcript delta + audio).
                 ack_delta = json.loads(ws.receive_text())
-                assert ack_delta["type"] == "response.audio_transcript.delta"
+                assert ack_delta["type"] == "response.output_audio_transcript.delta"
                 assert ack_delta["delta"] == "je regarde"
                 # Consomme les chunks audio de l'ack jusqu'au done.
                 while True:
                     event = json.loads(ws.receive_text())
-                    if event["type"] == "response.audio.done":
+                    if event["type"] == "response.output_audio.done":
                         break
 
                 # 4) Tool call généré vers OWUI.
@@ -429,14 +429,14 @@ class TestToolsRelayWsIntegration:
                     "item": {"content": [{"type": "text", "text": "Paris."}]},
                 }))
                 result_delta = json.loads(ws.receive_text())
-                assert result_delta["type"] == "response.audio_transcript.delta"
+                assert result_delta["type"] == "response.output_audio_transcript.delta"
                 assert result_delta["delta"] == "Paris."
                 # Chunks audio + done + response.done.
                 seen_audio = False
                 seen_response_done = False
                 for _ in range(10):
                     event = json.loads(ws.receive_text())
-                    if event["type"] == "response.audio.delta":
+                    if event["type"] == "response.output_audio.delta":
                         seen_audio = True
                     elif event["type"] == "response.done":
                         seen_response_done = True

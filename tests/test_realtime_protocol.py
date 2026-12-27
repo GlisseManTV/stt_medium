@@ -100,15 +100,15 @@ class TestServerEventConstructors:
         pcm = b"\x00\x01" * 480  # 480 octets de PCM factice
         event = protocol.audio_delta_event(base64.b64encode(pcm).decode())
         data = json.loads(event.to_json())
-        assert data["type"] == "response.audio.delta"
+        assert data["type"] == "response.output_audio.delta"
         assert base64.b64decode(data["delta"]) == pcm
 
     def test_audio_transcript_delta_and_done(self):
         delta = json.loads(protocol.audio_transcript_delta_event("Salut !").to_json())
         done = json.loads(protocol.audio_transcript_done_event("Salut !").to_json())
-        assert delta["type"] == "response.audio_transcript.delta"
+        assert delta["type"] == "response.output_audio_transcript.delta"
         assert delta["delta"] == "Salut !"
-        assert done["type"] == "response.audio_transcript.done"
+        assert done["type"] == "response.output_audio_transcript.done"
         assert done["transcript"] == "Salut !"
 
     def test_response_done(self):
@@ -132,7 +132,7 @@ class TestServerEventConstructors:
         assert committed["type"] == "input_audio_buffer.committed"
         assert committed["item_id"] == "item_9"
         assert cleared["type"] == "input_audio_buffer.cleared"
-        assert audio_done["type"] == "response.audio.done"
+        assert audio_done["type"] == "response.output_audio.done"
 
 
 class TestKnownEventTypes:
@@ -159,10 +159,10 @@ class TestKnownEventTypes:
             "response.created",
             "response.output_item.added",
             "response.function_call_arguments.done",
-            "response.audio_transcript.delta",
-            "response.audio_transcript.done",
-            "response.audio.delta",
-            "response.audio.done",
+            "response.output_audio_transcript.delta",
+            "response.output_audio_transcript.done",
+            "response.output_audio.delta",
+            "response.output_audio.done",
             "response.done",
             "error",
         }

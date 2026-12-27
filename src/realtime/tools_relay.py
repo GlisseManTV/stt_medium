@@ -33,7 +33,7 @@ async def send_audio_pcm(
     item_id: str,
     response_id: str,
 ) -> None:
-    """Émet du PCM 24 kHz en chunks ``response.audio.delta`` + ``audio.done``.
+    """Émet du PCM 24 kHz en chunks ``response.output_audio.delta`` + ``audio.done``.
 
     Args:
         send_text: coroutine ``async (str) -> None`` d'envoi d'un événement

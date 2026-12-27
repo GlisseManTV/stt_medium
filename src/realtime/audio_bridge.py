@@ -255,10 +255,10 @@ async def speak_text_over_ws(
 ) -> int:
     """Synthétise un texte phrase par phrase et le streame en PCM 24 kHz.
 
-    Pour chaque phrase : ``response.audio_transcript.delta`` (OWUI affiche le
-    texte) puis XTTS partagé → WAV → PCM 24 kHz → chunks ``response.audio.delta``
-    en base64 (100 ms). En fin de file : ``response.audio.done`` puis
-    ``response.audio_transcript.done``.
+    Pour chaque phrase : ``response.output_audio_transcript.delta`` (OWUI affiche le
+    texte) puis XTTS partagé → WAV → PCM 24 kHz → chunks ``response.output_audio.delta``
+    en base64 (100 ms). En fin de file : ``response.output_audio.done`` puis
+    ``response.output_audio_transcript.done``.
 
     Args:
         send_text: coroutine d'envoi d'un événement JSON sérialisé.

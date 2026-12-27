@@ -481,8 +481,8 @@ class TestDirectModeTurn:
 
         types = ws.types()
         assert "response.created" in types
-        assert "response.audio_transcript.delta" in types
-        assert "response.audio.delta" in types
+        assert "response.output_audio_transcript.delta" in types
+        assert "response.output_audio.delta" in types
         assert types[-1] == "response.done"
 
         # Les 2 phrases ont été synthétisées (TTS mocké).
@@ -492,6 +492,61 @@ class TestDirectModeTurn:
         history = session_state["llm_history"]
         roles = [m["role"] for m in history._messages]
         assert roles == ["user", "assistant"]
+
+    @pytest.mark.asyncio
+    async def test_evenements_audio_noms_canoniques_owui(self, fake_llm, fake_tts,
+                                                         direct_config):
+        """Bug prod : OWUI (Bridge >= 0.12) ignore les anciens noms beta.
+
+        Le client OWUI ne traite QUE les noms canoniques OpenAI
+        ``response.output_audio.delta`` / ``response.output_audio_transcript.*``
+        (src/lib/utils/realtime.ts). Un tour complet doit les émettre avec une
+        charge utile valide — et jamais les anciens noms beta
+        ``response.audio.*`` (silencieusement ignorés côté client).
+        """
+        import base64
+
+        from src.realtime import direct_mode
+
+        direct_config.split_min_chars = 5
+        fake_llm.scenarios[:] = [[
+            _content_chunk("Salut ! Ça va très bien."),
+            _done_chunk(),
+        ]]
+
+        ws = FakeWebSocket()
+        session_state = {}
+        await direct_mode.run_direct_turn(ws, session_state, "Salut, ça va ?")
+
+        types = ws.types()
+        assert protocol.EV_AUDIO_DELTA in types
+        assert protocol.EV_AUDIO_TRANSCRIPT_DELTA in types
+        # Anciens noms beta : ne doivent PLUS être émis.
+        assert "response.audio.delta" not in types
+        assert "response.audio_transcript.delta" not in types
+        assert "response.audio.done" not in types
+        assert "response.audio_transcript.done" not in types
+
+        # Chunks audio : base64 valide, PCM 16 bits aligné, ids présents.
+        audio_events = [e for e in ws.sent if e["type"] == protocol.EV_AUDIO_DELTA]
+        assert audio_events, "au moins un chunk audio attendu"
+        for event in audio_events:
+            pcm = base64.b64decode(event["delta"], validate=True)
+            assert pcm and len(pcm) % 2 == 0
+            assert event["response_id"] and event["item_id"]
+            assert event["content_index"] == 0
+            assert event["output_index"] == 0
+
+        # Transcript : la concaténation des deltas reconstitue la phrase.
+        transcript_events = [e for e in ws.sent
+                             if e["type"] == protocol.EV_AUDIO_TRANSCRIPT_DELTA]
+        texte = "".join(e["delta"] for e in transcript_events)
+        assert "Salut" in texte and "bien." in texte
+
+        # Accusés de fin canoniques puis response.done en dernier.
+        assert protocol.EV_AUDIO_TRANSCRIPT_DONE in types
+        assert protocol.EV_AUDIO_DONE in types
+        assert types[-1] == "response.done"
 
     @pytest.mark.asyncio
     async def test_tour_avec_tool_call(self, fake_llm, fake_tts, direct_config,
@@ -643,7 +698,7 @@ class TestContextSnapshotNotSynthesized:
         await routes._handle_conversation_item_create(ws, session_state,
                                                       _snapshot_event())
 
-        # Rien envoyé au client (pas de response.audio.delta, pas d'erreur).
+        # Rien envoyé au client (pas de response.output_audio.delta, pas d'erreur).
         assert ws.sent == []
         # Le snapshot est stocké en silence dans l'historique LLM (son but).
         history = session_state.get("llm_history")

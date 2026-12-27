@@ -12,8 +12,8 @@ Serveur → client :
     conversation.item.input_audio_transcription.completed,
     response.created, response.output_item.added,
     response.function_call_arguments.done,
-    response.audio_transcript.delta/done,
-    response.audio.delta/done, response.done, error
+    response.output_audio_transcript.delta/done,
+    response.output_audio.delta/done, response.done, error
 
 Les payloads audio sont du PCM 16 bits / 24 kHz / mono encodé en base64
 (exigence OWUI). La sérialisation est du JSON brut (``str``), conformement
@@ -49,14 +49,29 @@ EV_TRANSCRIPTION_COMPLETED = "conversation.item.input_audio_transcription.comple
 EV_RESPONSE_CREATED = "response.created"
 EV_RESPONSE_OUTPUT_ITEM_ADDED = "response.output_item.added"
 EV_FUNCTION_CALL_ARGS_DONE = "response.function_call_arguments.done"
-EV_AUDIO_TRANSCRIPT_DELTA = "response.audio_transcript.delta"
-EV_AUDIO_TRANSCRIPT_DONE = "response.audio_transcript.done"
-EV_AUDIO_DELTA = "response.audio.delta"
-EV_AUDIO_DONE = "response.audio.done"
+# Noms CANONIQUES de l'API Realtime OpenAI (révision 2025) pour le flux audio
+# de sortie. OWUI (architecture « Bridge » >= 0.12, voir
+# backend/open_webui/routers/audio/realtime.py et src/lib/utils/realtime.ts)
+# ne traite QUE ces noms : les anciens noms beta ``response.audio.delta`` /
+# ``response.audio_transcript.*`` étaient silencieusement ignorés par le
+# client (bug prod : aucun audio ni texte de l'assistant affiché).
+EV_AUDIO_TRANSCRIPT_DELTA = "response.output_audio_transcript.delta"
+EV_AUDIO_TRANSCRIPT_DONE = "response.output_audio_transcript.done"
+EV_AUDIO_DELTA = "response.output_audio.delta"
+EV_AUDIO_DONE = "response.output_audio.done"
 EV_RESPONSE_DONE = "response.done"
 EV_ERROR = "error"
 
+# Anciens noms beta (pré-révision) — conservés en lecture seule pour la
+# tolérance de parsing (KNOWN_EVENT_TYPES) et la documentation. Ne PLUS
+# émettre : les clients OWUI récents les ignorent.
+EV_AUDIO_TRANSCRIPT_DELTA_LEGACY = "response.audio_transcript.delta"
+EV_AUDIO_TRANSCRIPT_DONE_LEGACY = "response.audio_transcript.done"
+EV_AUDIO_DELTA_LEGACY = "response.audio.delta"
+EV_AUDIO_DONE_LEGACY = "response.audio.done"
+
 # Tous les événements connus (utile au serveur de capture et aux tests).
+# Les anciens noms beta sont inclus pour tolérer du trafic legacy (parse).
 KNOWN_EVENT_TYPES = frozenset({
     EV_SESSION_UPDATE, EV_INPUT_AUDIO_APPEND, EV_INPUT_AUDIO_COMMIT,
     EV_INPUT_AUDIO_CLEAR, EV_CONVERSATION_ITEM_CREATE, EV_RESPONSE_CREATE,
@@ -66,6 +81,8 @@ KNOWN_EVENT_TYPES = frozenset({
     EV_RESPONSE_OUTPUT_ITEM_ADDED, EV_FUNCTION_CALL_ARGS_DONE,
     EV_AUDIO_TRANSCRIPT_DELTA, EV_AUDIO_TRANSCRIPT_DONE, EV_AUDIO_DELTA,
     EV_AUDIO_DONE, EV_RESPONSE_DONE, EV_ERROR,
+    EV_AUDIO_TRANSCRIPT_DELTA_LEGACY, EV_AUDIO_TRANSCRIPT_DONE_LEGACY,
+    EV_AUDIO_DELTA_LEGACY, EV_AUDIO_DONE_LEGACY,
 })
 
 
@@ -208,7 +225,7 @@ def function_call_args_done_event(call_id: str, name: str, arguments: str,
 
 def audio_transcript_delta_event(delta: str, item_id: Optional[str] = None,
                                  response_id: Optional[str] = None) -> RealtimeEvent:
-    """``response.audio_transcript.delta`` — texte prononcé (affiché par OWUI)."""
+    """``response.output_audio_transcript.delta`` — texte prononcé (affiché par OWUI)."""
     return RealtimeEvent(EV_AUDIO_TRANSCRIPT_DELTA, {
         "item_id": item_id or new_id("item"),
         "response_id": response_id or new_id("resp"),
@@ -220,7 +237,7 @@ def audio_transcript_delta_event(delta: str, item_id: Optional[str] = None,
 
 def audio_transcript_done_event(transcript: str, item_id: Optional[str] = None,
                                 response_id: Optional[str] = None) -> RealtimeEvent:
-    """``response.audio_transcript.done`` — transcript complet de la réponse."""
+    """``response.output_audio_transcript.done`` — transcript complet de la réponse."""
     return RealtimeEvent(EV_AUDIO_TRANSCRIPT_DONE, {
         "item_id": item_id or new_id("item"),
         "response_id": response_id or new_id("resp"),
@@ -232,7 +249,7 @@ def audio_transcript_done_event(transcript: str, item_id: Optional[str] = None,
 
 def audio_delta_event(audio_b64: str, item_id: Optional[str] = None,
                       response_id: Optional[str] = None) -> RealtimeEvent:
-    """``response.audio.delta`` — chunk PCM 24 kHz mono en base64."""
+    """``response.output_audio.delta`` — chunk PCM 24 kHz mono en base64."""
     return RealtimeEvent(EV_AUDIO_DELTA, {
         "item_id": item_id or new_id("item"),
         "response_id": response_id or new_id("resp"),
@@ -244,7 +261,7 @@ def audio_delta_event(audio_b64: str, item_id: Optional[str] = None,
 
 def audio_done_event(item_id: Optional[str] = None,
                      response_id: Optional[str] = None) -> RealtimeEvent:
-    """``response.audio.done`` — fin du flux audio d'une réponse."""
+    """``response.output_audio.done`` — fin du flux audio d'une réponse."""
     return RealtimeEvent(EV_AUDIO_DONE, {
         "item_id": item_id or new_id("item"),
         "response_id": response_id or new_id("resp"),

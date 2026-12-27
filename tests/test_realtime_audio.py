@@ -302,16 +302,16 @@ class TestSpeakTextOverWs:
 
         types = sender.types()
         # 2 transcript deltas (un par phrase) ...
-        assert types.count("response.audio_transcript.delta") == 2
+        assert types.count("response.output_audio_transcript.delta") == 2
         # ... 6 chunks audio (3 par phrase : 4800 + 4800 + 100 octets) ...
-        assert types.count("response.audio.delta") == 6
+        assert types.count("response.output_audio.delta") == 6
         # ... puis audio.done et transcript.done en fin de file.
-        assert types[-2] == "response.audio.done"
-        assert types[-1] == "response.audio_transcript.done"
+        assert types[-2] == "response.output_audio.done"
+        assert types[-1] == "response.output_audio_transcript.done"
         assert sender.events[-1]["transcript"] == "Première phrase. Deuxième phrase !"
         # Chunks ≤ 100 ms (4800 octets à 24 kHz).
         for event in sender.events:
-            if event["type"] == "response.audio.delta":
+            if event["type"] == "response.output_audio.delta":
                 assert len(event["delta"]) > 0
 
     @pytest.mark.asyncio

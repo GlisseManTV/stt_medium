@@ -235,7 +235,7 @@ class TestRealtimeWsEndToEnd:
 
                     # Ack « je regarde » puis tool call vers OWUI.
                     ack = json.loads(ws.receive_text())
-                    assert ack["type"] == "response.audio_transcript.delta"
+                    assert ack["type"] == "response.output_audio_transcript.delta"
                     assert ack["delta"] == "je regarde"
                     while True:
                         event = json.loads(ws.receive_text())
@@ -251,7 +251,7 @@ class TestRealtimeWsEndToEnd:
                     saw_audio = False
                     for _ in range(10):
                         event = json.loads(ws.receive_text())
-                        if event["type"] == "response.audio.delta":
+                        if event["type"] == "response.output_audio.delta":
                             saw_audio = True
                         elif event["type"] == "response.done":
                             break
