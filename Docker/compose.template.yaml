@@ -70,7 +70,12 @@ services:
       - REALTIME_VAD_THRESHOLD=0.5         # Sensibilité du VAD Silero (probabilité de parole, 0–1)
       - REALTIME_TTS_VOICE=fr_fr_denise    # Voix XTTS utilisée pour la parole (WAV dans voices/ ou TTS_SPEAKER_DIR)
       - REALTIME_TTS_LANGUAGE=fr           # Langue de synthèse passante à XTTS (ISO 639-1)
-      - REALTIME_TOOL_ACK=je regarde       # Phrase TTS prononcée avant l'attente de la réponse du chat. Chaîne vide = pas d'ack.
+      # REALTIME_TOOL_ACK : NON défini → ack CONTEXTUEL (phrase choisie selon le
+      #   transcript : pools recherche/rapide/générique, src/realtime/ack_phrases.py).
+      #   Définir une phrase (ex. REALTIME_TOOL_ACK=je regarde) = override statique ;
+      #   définir vide (REALTIME_TOOL_ACK=) = ack désactivé.
+      - REALTIME_FILLER_ENABLED=true       # Filler TTS unique si l'attente du résultat OWUI dépasse REALTIME_FILLER_DELAY_S (indépendant de l'ack).
+      - REALTIME_FILLER_DELAY_S=10.0       # Délai (secondes) avant émission du filler d'attente (défaut 10.0).
       - REALTIME_TOOL_RESULT_TIMEOUT_S=120 # Timeout d'attente du résultat OWUI (mode pipeline) en secondes. 0 = pas de timeout.
       - REALTIME_MAX_TURNS=0               # Nombre max de tours par session (garde-fou). 0 = illimité.
       - REALTIME_SESSION_TIMEOUT_S=300     # Timeout d'inactivité (secondes) avant fermeture de la session

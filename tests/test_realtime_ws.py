@@ -67,7 +67,10 @@ class TestRealtimeConfig:
         assert fresh.vad_silence_ms == 600
         assert fresh.vad_threshold == 0.5
         assert fresh.tts_voice == "fr_fr_denise"
-        assert fresh.tool_ack == "je regarde"
+        # REALTIME_TOOL_ACK non défini → mode contextuel (override statique None).
+        assert fresh.tool_ack is None
+        assert fresh.realtime_filler_enabled is True
+        assert fresh.realtime_filler_delay_s == 10.0
         assert fresh.max_turns == 0
         assert fresh.session_timeout_s == 300
         assert fresh.mode == "pipeline"
@@ -172,6 +175,8 @@ class TestRealtimeWsEndToEnd:
             return "quel est la capitale de la France ?", 0.99
 
         async def fake_synthesize(text, model_manager, voice=None, language="fr", speed=1.0):
+            # Filler différé désactivé : seul l'ack est synthétisé dans ce test.
+            monkeypatch.setattr("src.realtime.config.realtime_config.realtime_filler_enabled", False)
             return b"\x00" * 4800  # 1 chunk de 100 ms
 
         monkeypatch.setattr(
@@ -241,7 +246,17 @@ class TestRealtimeWsEndToEnd:
                     # response.done — format exigé par le Bridge OWUI).
                     ack = json.loads(ws.receive_text())
                     assert ack["type"] == "response.output_audio_transcript.delta"
-                    assert ack["delta"] == "je regarde"
+                    # Mode contextuel : phrase choisie heuristiquement selon le
+                    # transcript (appartenance à un des pools, plus de « je
+                    # regarde » garanti).
+                    from src.realtime.ack_phrases import (
+                        ACK_POOL_GENERIQUE,
+                        ACK_POOL_RAPIDE,
+                        ACK_POOL_RECHERCHE,
+                    )
+                    assert ack["delta"] in (
+                        set(ACK_POOL_GENERIQUE) | set(ACK_POOL_RAPIDE)
+                        | set(ACK_POOL_RECHERCHE))
                     while True:
                         event = json.loads(ws.receive_text())
                         if event["type"] == "response.output_item.done":

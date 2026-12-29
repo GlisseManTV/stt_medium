@@ -2,8 +2,11 @@
 
 Règle V1 (pipeline OWUI-native) : À CHAQUE transcript, le serveur :
 
-1. prononce immédiatement un court ack TTS configurable (défaut « je regarde »,
-   ``REALTIME_TOOL_ACK``) via le XTTS partagé — couvre l'attente du chat ;
+1. prononce immédiatement un court ack TTS — par défaut choisi selon le
+   contexte du transcript (:mod:`src.realtime.ack_phrases`, sélection
+   heuristique sans LLM), ou phrase statique via ``REALTIME_TOOL_ACK`` —
+   couvre l'attente du chat ; si l'attente dure plus que
+   ``REALTIME_FILLER_DELAY_S``, un filler TTS unique est émis ;
 2. émet un tool call ``generate_chat_completion`` au FORMAT EXACT attendu par
    le Bridge OWUI (vérifié dans ``backend/open_webui/routers/audio/realtime.py``
    ``CallProtocol.observe`` et ``src/lib/utils/realtime.ts``) :
@@ -36,6 +39,7 @@ import logging
 from typing import Any, List, Optional, Tuple
 
 from . import protocol
+from .ack_phrases import select_ack, select_filler
 from .audio_bridge import iter_pcm_chunks, synthesize_text_pcm16
 from .config import realtime_config
 
@@ -102,33 +106,33 @@ async def _safe_send(websocket: Any, payload: str) -> None:
         logger.debug("[REALTIME] Envoi impossible (connexion fermée): %s", e)
 
 
-async def speak_ack(websocket: Any, session_state: dict) -> bool:
-    """Prononce l'ack TTS (« je regarde ») avant l'attente du chat.
+async def _emit_spoken_text(websocket: Any, text: str, label: str = "Phrase") -> bool:
+    """Synthétise ``text`` via le XTTS partagé et l'émet au client OWUI.
+
+    Cycle exigé par le client (OWUI) : ``response.output_audio_transcript.
+    delta`` (texte affiché) puis chunks ``response.output_audio.delta`` →
+    ``response.output_audio.done`` avec un couple item_id/response_id propre.
 
     Retourne ``True`` si un audio a été émis. Les erreurs de synthèse sont
-    journalisées mais ne bloquent PAS le relais tool call (l'ack est un
-    best-effort de latence perçue).
+    journalisées mais ne bloquent JAMAIS l'appelant (best-effort de latence
+    perçue : ack, filler d'attente).
     """
-    ack_text = (realtime_config.tool_ack or "").strip()
-    if not ack_text:
-        return False
-
     model_manager = getattr(websocket.app.state, "model_manager", None)
     if model_manager is None:
-        logger.warning("[REALTIME] ModelManager absent — ack TTS ignoré")
+        logger.warning("[REALTIME] ModelManager absent — %s TTS ignoré", label)
         return False
 
     item_id = protocol.new_id("item")
     response_id = protocol.new_id("resp")
     try:
         pcm = await synthesize_text_pcm16(
-            ack_text,
+            text,
             model_manager,
             voice=realtime_config.tts_voice,
             language=realtime_config.tts_language,
         )
     except Exception as e:
-        logger.warning("[REALTIME] Échec de synthèse de l'ack: %s", e)
+        logger.warning("[REALTIME] Échec de synthèse (%s): %s", label, e)
         return False
 
     if not pcm:
@@ -136,13 +140,42 @@ async def speak_ack(websocket: Any, session_state: dict) -> bool:
 
     # Texte prononcé (OWUI l'affiche) puis audio en chunks.
     await _safe_send(websocket, protocol.audio_transcript_delta_event(
-        ack_text, item_id=item_id, response_id=response_id,
+        text, item_id=item_id, response_id=response_id,
     ).to_json())
     await send_audio_pcm(
         lambda payload: _safe_send(websocket, payload), pcm, item_id, response_id
     )
-    logger.info("[REALTIME] Ack prononcé: '%s'", ack_text)
+    logger.info("[REALTIME] %s prononcé: '%s'", label, text)
     return True
+
+
+async def speak_ack(websocket: Any, session_state: dict) -> bool:
+    """Prononce un ack TTS d'attente avant la délégation du chat.
+
+    Sélection de la phrase :
+    - ``REALTIME_TOOL_ACK`` défini non vide → phrase statique (rétrocompat) ;
+    - ``REALTIME_TOOL_ACK`` défini vide → ack désactivé (``False``) ;
+    - ``REALTIME_TOOL_ACK`` NON défini → mode contextuel : phrase choisie
+      heuristiquement selon ``session_state["last_transcript"]``
+      (:func:`src.realtime.ack_phrases.select_ack`, sans appel LLM).
+
+    Retourne ``True`` si un audio a été émis. Les erreurs de synthèse sont
+    journalisées mais ne bloquent PAS le relais tool call (l'ack est un
+    best-effort de latence perçue). La phrase émise est mémorisée dans
+    ``session_state["last_ack_text"]`` (distinction ack/filler).
+    """
+    configured = realtime_config.tool_ack
+    if configured is None:
+        ack_text = select_ack(session_state.get("last_transcript"))
+    else:
+        ack_text = configured.strip()
+        if not ack_text:
+            return False
+
+    emitted = await _emit_spoken_text(websocket, ack_text, label="Ack")
+    if emitted:
+        session_state["last_ack_text"] = ack_text
+    return emitted
 
 
 async def emit_tool_call(websocket: Any, session_state: dict, transcript: str) -> None:
@@ -204,6 +237,7 @@ async def emit_tool_call(websocket: Any, session_state: dict, transcript: str) -
         "response_id": response_id,
         "input_item_id": input_item_id,
         "watchdog": None,
+        "filler_timer": None,
     }
     session_state["pending_tool_call"] = pending
     timeout_s = realtime_config.tool_result_timeout_s
@@ -214,10 +248,22 @@ async def emit_tool_call(websocket: Any, session_state: dict, transcript: str) -
             )
         except RuntimeError as e:  # pas de boucle (tests synchrones) : pas de watchdog
             logger.debug("[REALTIME] Watchdog résultat OWUI non armé: %s", e)
+    # Filler d'attente prolongée : si le résultat n'est pas arrivé à
+    # REALTIME_FILLER_DELAY_S, UNE SEULE phrase de remplissage TTS est émise
+    # (indépendante de l'ack — même sans ack initial). Annulé dès que le
+    # résultat arrive ou que le tool call est abandonné.
+    delay_s = realtime_config.realtime_filler_delay_s
+    if realtime_config.realtime_filler_enabled and delay_s and delay_s > 0:
+        try:
+            pending["filler_timer"] = asyncio.get_event_loop().create_task(
+                _tool_result_filler(websocket, session_state, call_id, delay_s)
+            )
+        except RuntimeError as e:  # pas de boucle (tests synchrones) : pas de filler
+            logger.debug("[REALTIME] Filler d'attente non armé: %s", e)
 
 
 def cancel_pending_tool_call(session_state: dict) -> None:
-    """Annule le tool call OWUI en attente (watchdog + état).
+    """Annule le tool call OWUI en attente (watchdog + filler + état).
 
     Appelé : avant d'émettre un nouveau tool call, à la réception du résultat,
     sur ``input_audio_buffer.clear`` et à la fermeture de session.
@@ -225,10 +271,38 @@ def cancel_pending_tool_call(session_state: dict) -> None:
     pending = session_state.get("pending_tool_call")
     if not pending:
         return
-    watchdog = pending.get("watchdog")
-    if watchdog is not None and not watchdog.done():
-        watchdog.cancel()
+    for key in ("watchdog", "filler_timer"):
+        task = pending.get(key)
+        if task is not None and not task.done():
+            task.cancel()
     session_state["pending_tool_call"] = None
+
+
+async def _tool_result_filler(websocket: Any, session_state: dict,
+                              call_id: str, delay_s: float) -> None:
+    """Émet UNE phrase de remplissage TTS si le résultat OWUI tarde.
+
+    Déclenchée ``delay_s`` (``REALTIME_FILLER_DELAY_S``) après l'émission du
+    tool call : si le ``function_call_output`` correspondant n'est pas encore
+    arrivé, un filler (pool :mod:`src.realtime.ack_phrases`, sélection sans
+    LLM, distinct de l'ack du tour) est synthétisé et émis avec la même
+    mécanique que l'ack (item/response id propres, delta → done). Best-effort
+    silencieux : session fermée, websocket mort ou échec de synthèse sont
+    ignorés.
+    """
+    try:
+        await asyncio.sleep(delay_s)
+    except asyncio.CancelledError:
+        return
+    pending = session_state.get("pending_tool_call")
+    if not pending or pending.get("call_id") != call_id:
+        return  # Résultat reçu entre-temps (ou tool call annulé) : rien à faire.
+    if not realtime_config.realtime_filler_enabled:
+        return
+    filler_text = select_filler(last_ack=session_state.get("last_ack_text"))
+    logger.info("[REALTIME] Attente > %.1fs sans résultat OWUI — filler émis",
+                delay_s)
+    await _emit_spoken_text(websocket, filler_text, label="Filler d'attente")
 
 
 async def _tool_result_watchdog(websocket: Any, session_state: dict,

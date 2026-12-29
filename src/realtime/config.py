@@ -9,7 +9,7 @@ si ``enabled`` est vrai (``REALTIME_ENABLED=true``) — comportement par défaut
 import json
 import os
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Optional
 
 
 def _env_bool(name: str, default: str = "false") -> bool:
@@ -68,8 +68,16 @@ class RealtimeConfig:
     tts_voice: str = os.getenv("REALTIME_TTS_VOICE", "fr_fr_denise")
     # Langue de synthèse passante à XTTS.
     tts_language: str = os.getenv("REALTIME_TTS_LANGUAGE", "fr")
-    # Phrase TTS prononcée immédiatement ("je regarde") avant l'attente du chat.
-    tool_ack: str = os.getenv("REALTIME_TOOL_ACK", "je regarde")
+    # Override statique OPTIONNEL de l'ack TTS prononcé avant l'attente du chat :
+    # - variable NON définie → mode contextuel (sélection heuristique selon le
+    #   transcript via src/realtime/ack_phrases.py, défaut) ;
+    # - variable définie non vide → phrase statique (rétrocompat « je regarde ») ;
+    # - variable définie vide → ack désactivé (comportement historique).
+    tool_ack: Optional[str] = os.getenv("REALTIME_TOOL_ACK")
+    # Phrase de remplissage émise si l'attente du résultat OWUI dure trop
+    # longtemps (REALTIME_FILLER_DELAY_S). Indépendante de l'ack.
+    realtime_filler_enabled: bool = _env_bool("REALTIME_FILLER_ENABLED", "true")
+    realtime_filler_delay_s: float = float(os.getenv("REALTIME_FILLER_DELAY_S", "10.0"))
     # Timeout d'attente du résultat OWUI (mode pipeline) : si aucun
     # ``function_call_output`` correspondant au tool call en attente n'est reçu
     # dans ce délai, l'attente est abandonnée (response.done status=failed,

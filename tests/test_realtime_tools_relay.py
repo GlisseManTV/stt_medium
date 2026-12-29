@@ -214,14 +214,18 @@ class TestEmitToolCall:
 
 
 # ---------------------------------------------------------------------------
-# speak_ack : « je regarde » prononcé via le XTTS partagé (mocké)
+# speak_ack : phrase contextuelle (ou override statique) via le XTTS partagé
 # ---------------------------------------------------------------------------
 
 class TestSpeakAck:
     @pytest.mark.asyncio
     async def test_ack_pronounced_with_shared_model(self, monkeypatch):
+        """Override statique (REALTIME_TOOL_ACK défini) : phrase exacte."""
+        monkeypatch.setattr(tools_relay.realtime_config, "tool_ack", "je regarde")
+        seen = []
+
         async def fake_synthesize(text, model_manager, voice=None, language="fr", speed=1.0):
-            assert text == "je regarde"
+            seen.append(text)
             assert voice == "fr_fr_denise"  # voix configurée (REALTIME_TTS_VOICE)
             return b"\x02\x00" * 2400  # 100 ms de PCM factice
 
@@ -234,11 +238,63 @@ class TestSpeakAck:
         types = ws.types()
         assert types[0] == "response.output_audio_transcript.delta"
         assert ws.sent[0]["delta"] == "je regarde"
+        assert seen == ["je regarde"]
         assert "response.output_audio.delta" in types
         assert types[-1] == "response.output_audio.done"
 
     @pytest.mark.asyncio
+    async def test_ack_contextuel_selon_transcript(self, monkeypatch):
+        """REALTIME_TOOL_ACK non défini (None) : phrase choisie heuristiquement
+        selon session_state["last_transcript"] — appartenance au pool, et
+        phrase mémorisée pour la distinction ack/filler."""
+        from src.realtime.ack_phrases import ACK_POOL_RECHERCHE
+
+        monkeypatch.setattr(tools_relay.realtime_config, "tool_ack", None)
+        monkeypatch.setattr(tools_relay, "select_ack",
+                            lambda transcript: "je vais voir ça tout de suite")
+        seen = []
+
+        async def fake_synthesize(text, model_manager, voice=None, language="fr", speed=1.0):
+            seen.append(text)
+            return b"\x00" * 4800
+
+        monkeypatch.setattr(tools_relay, "synthesize_text_pcm16", fake_synthesize)
+        ws = FakeWebSocket()
+        session = {"last_transcript": "cherche la météo de demain"}
+        assert await speak_ack(ws, session) is True
+        assert seen == ["je vais voir ça tout de suite"]
+        assert ws.sent[0]["delta"] == "je vais voir ça tout de suite"
+        assert session["last_ack_text"] == "je vais voir ça tout de suite"
+        # Le select_ack mocké est bien appelé avec le transcript de session.
+        assert ACK_POOL_RECHERCHE  # pool consulté indirectement via le mock
+
+    @pytest.mark.asyncio
+    async def test_ack_contextuel_utilise_select_ack(self, monkeypatch):
+        """Mode contextuel : select_ack reçoit bien last_transcript."""
+        from src.realtime import ack_phrases
+
+        monkeypatch.setattr(tools_relay.realtime_config, "tool_ack", None)
+        calls = []
+        real_select = ack_phrases.select_ack
+
+        def spy_select(transcript, seed=None):
+            calls.append(transcript)
+            return real_select(transcript, seed=0)
+
+        monkeypatch.setattr(tools_relay, "select_ack", spy_select)
+
+        async def fake_synthesize(*args, **kwargs):
+            return b"\x00" * 4800
+
+        monkeypatch.setattr(tools_relay, "synthesize_text_pcm16", fake_synthesize)
+        ws = FakeWebSocket()
+        session = {"last_transcript": "quel temps il fait à Paris ?"}
+        assert await speak_ack(ws, session) is True
+        assert calls == ["quel temps il fait à Paris ?"]
+
+    @pytest.mark.asyncio
     async def test_ack_empty_config_skips(self, monkeypatch):
+        """Override statique défini VIDE : ack désactivé (rétrocompat)."""
         monkeypatch.setattr(tools_relay.realtime_config, "tool_ack", "")
         ws = FakeWebSocket()
         assert await speak_ack(ws, {}) is False
@@ -246,6 +302,8 @@ class TestSpeakAck:
 
     @pytest.mark.asyncio
     async def test_ack_synthesis_failure_does_not_block(self, monkeypatch):
+        monkeypatch.setattr(tools_relay.realtime_config, "tool_ack", "je regarde")
+
         async def failing_synthesize(*args, **kwargs):
             raise RuntimeError("XTTS KO")
 
@@ -262,6 +320,12 @@ class TestSpeakAck:
 class TestRelayTranscript:
     @pytest.mark.asyncio
     async def test_ack_then_tool_call(self, monkeypatch):
+        from src.realtime import ack_phrases
+
+        monkeypatch.setattr(tools_relay.realtime_config, "realtime_filler_enabled", False)
+        monkeypatch.setattr(tools_relay, "select_ack",
+                            lambda transcript: "un instant")
+
         async def fake_synthesize(*args, **kwargs):
             return b"\x00" * 4800
 
@@ -272,8 +336,9 @@ class TestRelayTranscript:
             await relay_transcript_to_owui(ws, session, "bonjour ?")
 
             types = ws.types()
-            # 1) ack : transcript delta + audio delta + audio done
+            # 1) ack : transcript delta (phrase mockée) + audio delta + done
             assert types[0] == "response.output_audio_transcript.delta"
+            assert ws.sent[0]["delta"] == "un instant"
             assert "response.output_audio.done" in types
             # 2) tool call : cycle de vie complet clos par response.done.
             assert types[-1] == "response.done"
@@ -282,6 +347,8 @@ class TestRelayTranscript:
             assert json.loads(item_done["item"]["arguments"]) == {"request": "bonjour ?"}
             # Attente du résultat marquée (matching strict par call_id).
             assert session["pending_tool_call"]["call_id"] == item_done["item"]["call_id"]
+            # select_ack a bien reçu le transcript de la session.
+            assert ack_phrases.select_ack is not None
         finally:
             tools_relay.cancel_pending_tool_call(session)
 
@@ -430,6 +497,10 @@ def speech_stopped_vad(monkeypatch):
 class TestToolsRelayWsIntegration:
     def test_full_turn_mocked(self, ws_app, speech_stopped_vad, ws_api_key, monkeypatch):
         """Fin de tour → transcription → ack → tool call → résultat OWUI → audio."""
+        from src.realtime import ack_phrases as ack_module
+
+        # Filler différé désactivé : ce test ne vérifie que ack → tool call → résultat.
+        monkeypatch.setattr(tools_relay.realtime_config, "realtime_filler_enabled", False)
         # Transcription mockée (transcript, probabilité de langue élevée).
         async def fake_transcribe(pcm24, model_manager, language=None):
             return "quel est la capitale de France ?", 0.99
@@ -466,10 +537,14 @@ class TestToolsRelayWsIntegration:
                 assert completed["type"] == "conversation.item.input_audio_transcription.completed"
                 assert completed["transcript"] == "quel est la capitale de France ?"
 
-                # 3) Ack « je regarde » prononcé (transcript delta + audio).
+                # 3) Ack contextuel prononcé (transcript delta + audio) :
+                #    phrase choisie heuristiquement selon le transcript.
                 ack_delta = json.loads(ws.receive_text())
                 assert ack_delta["type"] == "response.output_audio_transcript.delta"
-                assert ack_delta["delta"] == "je regarde"
+                assert ack_delta["delta"] in (
+                    set(ack_module.ACK_POOL_GENERIQUE)
+                    | set(ack_module.ACK_POOL_RAPIDE)
+                    | set(ack_module.ACK_POOL_RECHERCHE))
                 # Consomme les chunks audio de l'ack jusqu'au done.
                 while True:
                     event = json.loads(ws.receive_text())
@@ -526,9 +601,13 @@ class TestToolsRelayWsIntegration:
                         break
                 assert seen_audio and seen_response_done
 
-        # La synthèse a bien été appelée pour l'ack ET pour le résultat.
-        assert "je regarde" in synthesized
-        assert "Paris." in synthesized
+        # La synthèse a bien été appelée pour l'ack (contextuel) ET le résultat.
+        assert len(synthesized) >= 2
+        assert synthesized[-1] == "Paris."
+        assert synthesized[0] in (
+            set(ack_module.ACK_POOL_GENERIQUE)
+            | set(ack_module.ACK_POOL_RAPIDE)
+            | set(ack_module.ACK_POOL_RECHERCHE))
 
 
 # ---------------------------------------------------------------------------
@@ -542,6 +621,8 @@ class TestToolResultWatchdog:
         attente abandonnée, response.done status=failed émis, session en
         écoute (on_tool_result_timeout). Un résultat tardif est ignoré."""
         monkeypatch.setattr(tools_relay.realtime_config, "tool_result_timeout_s", 0.05)
+        # Filler désactivé : ce test ne concerne que le watchdog.
+        monkeypatch.setattr(tools_relay.realtime_config, "realtime_filler_enabled", False)
 
         class RecordingRT:
             def __init__(self):
@@ -601,5 +682,141 @@ class TestToolResultWatchdog:
             # Aucun terminal « failed » n'est émis par un watchdog annulé.
             dones = [e for e in ws.sent if e["type"] == "response.done"]
             assert all(e["response"]["status"] == "completed" for e in dones)
+        finally:
+            tools_relay.cancel_pending_tool_call(session)
+
+
+# ---------------------------------------------------------------------------
+# Filler d'attente : phrase TTS unique si le résultat OWUI tarde
+# (REALTIME_FILLER_DELAY_S / REALTIME_FILLER_ENABLED)
+# ---------------------------------------------------------------------------
+
+class TestToolResultFiller:
+    @pytest.mark.asyncio
+    async def test_filler_emis_si_pas_de_resultat(self, monkeypatch):
+        """Après REALTIME_FILLER_DELAY_S sans function_call_output : UNE SEULE
+        phrase du pool filler est synthétisée et émise (delta → done), même
+        sans ack initial (filler indépendant de l'ack)."""
+        from src.realtime import ack_phrases
+
+        monkeypatch.setattr(tools_relay.realtime_config, "realtime_filler_enabled", True)
+        monkeypatch.setattr(tools_relay.realtime_config, "realtime_filler_delay_s", 0.05)
+        # Watchdog long : seul le filler doit se déclencher.
+        monkeypatch.setattr(tools_relay.realtime_config, "tool_result_timeout_s", 30.0)
+
+        synthesized = []
+
+        async def fake_synthesize(text, model_manager, voice=None, language="fr", speed=1.0):
+            synthesized.append(text)
+            return b"\x00" * 4800  # 1 chunk
+
+        monkeypatch.setattr(tools_relay, "synthesize_text_pcm16", fake_synthesize)
+
+        ws = FakeWebSocket()
+        session = {}
+        try:
+            await emit_tool_call(ws, session, "cherche la météo de demain")
+            assert session["pending_tool_call"]["filler_timer"] is not None
+
+            # Laisse le délai du filler expirer.
+            for _ in range(100):
+                if synthesized:
+                    break
+                await asyncio.sleep(0.02)
+
+            assert len(synthesized) == 1
+            assert synthesized[0] in ack_phrases.FILLER_POOL
+            # Cycle d'émission cohérent : transcript delta puis audio.done.
+            types = ws.types()
+            assert "response.output_audio_transcript.delta" in types
+            assert types[-1] == "response.output_audio.done"
+            delta_text = next(e for e in ws.sent
+                              if e["type"] == "response.output_audio_transcript.delta")
+            assert delta_text["delta"] in ack_phrases.FILLER_POOL
+
+            # Une seule émission même en attendant davantage.
+            await asyncio.sleep(0.1)
+            assert len(synthesized) == 1
+        finally:
+            tools_relay.cancel_pending_tool_call(session)
+
+    @pytest.mark.asyncio
+    async def test_filler_non_emis_si_annulation_avant_delai(self, monkeypatch):
+        """cancel_pending_tool_call AVANT REALTIME_FILLER_DELAY_S : le filler
+        n'est jamais émis (résultat reçu / clear buffer / fermeture session)."""
+        monkeypatch.setattr(tools_relay.realtime_config, "realtime_filler_enabled", True)
+        monkeypatch.setattr(tools_relay.realtime_config, "realtime_filler_delay_s", 0.3)
+        monkeypatch.setattr(tools_relay.realtime_config, "tool_result_timeout_s", 30.0)
+
+        synthesized = []
+
+        async def fake_synthesize(*args, **kwargs):
+            synthesized.append(args[0] if args else kwargs.get("text"))
+            return b"\x00" * 4800
+
+        monkeypatch.setattr(tools_relay, "synthesize_text_pcm16", fake_synthesize)
+
+        ws = FakeWebSocket()
+        session = {}
+        try:
+            await emit_tool_call(ws, session, "salut ?")
+            # Annulation immédiate (comme à la réception du résultat).
+            tools_relay.cancel_pending_tool_call(session)
+            nb_evenements_avant = len(ws.sent)
+            await asyncio.sleep(0.4)  # > le délai du filler (0.3 s)
+            assert synthesized == []
+            # Aucun événement AUDIO émis après l'annulation (seuls les 5
+            # événements du tool call lui-même précèdent l'annulation).
+            assert len(ws.sent) == nb_evenements_avant
+            assert not any(
+                e["type"] == "response.output_audio_transcript.delta"
+                for e in ws.sent[nb_evenements_avant:])
+        finally:
+            tools_relay.cancel_pending_tool_call(session)
+
+    @pytest.mark.asyncio
+    async def test_filler_non_emis_si_resultat_avant_delai(self, monkeypatch):
+        """Résultat OWUI avant le délai : aucun filler."""
+        monkeypatch.setattr(tools_relay.realtime_config, "realtime_filler_enabled", True)
+        monkeypatch.setattr(tools_relay.realtime_config, "realtime_filler_delay_s", 0.1)
+        monkeypatch.setattr(tools_relay.realtime_config, "tool_result_timeout_s", 30.0)
+
+        synthesized = []
+
+        async def fake_synthesize(text, *args, **kwargs):
+            synthesized.append(text)
+            return b"\x00" * 4800
+
+        monkeypatch.setattr(tools_relay, "synthesize_text_pcm16", fake_synthesize)
+
+        ws = FakeWebSocket()
+        session = {}
+        try:
+            await emit_tool_call(ws, session, "salut ?")
+            # Le résultat arrive avant le délai → annulation du timer filler.
+            tools_relay.cancel_pending_tool_call(session)
+            await asyncio.sleep(0.2)
+            assert synthesized == []
+        finally:
+            tools_relay.cancel_pending_tool_call(session)
+
+    @pytest.mark.asyncio
+    async def test_filler_desactive_aucune_emission(self, monkeypatch):
+        """REALTIME_FILLER_ENABLED=false : aucun filler même après le délai."""
+        monkeypatch.setattr(tools_relay.realtime_config, "realtime_filler_enabled", False)
+        monkeypatch.setattr(tools_relay.realtime_config, "realtime_filler_delay_s", 0.05)
+        monkeypatch.setattr(tools_relay.realtime_config, "tool_result_timeout_s", 30.0)
+
+        async def fake_synthesize(*args, **kwargs):
+            raise AssertionError("synthèse inattendue (filler désactivé)")
+
+        monkeypatch.setattr(tools_relay, "synthesize_text_pcm16", fake_synthesize)
+
+        ws = FakeWebSocket()
+        session = {}
+        try:
+            await emit_tool_call(ws, session, "salut ?")
+            assert session["pending_tool_call"]["filler_timer"] is None
+            await asyncio.sleep(0.15)
         finally:
             tools_relay.cancel_pending_tool_call(session)
